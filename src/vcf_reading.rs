@@ -11,15 +11,10 @@ const GZIP_MAGIC_BYTES: [u8; 2] = [0x1f, 0x8b];
 
 const READ_BUFFER_SIZE_IN_BYTES: usize = 1 << 20;
 
-/// One sample's genotype (the GT FORMAT field).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SampleGenotype {
-    /// Every allele is missing, e.g. `.` or `./.`.
-    NoCall,
-    /// The allele indices in GT order (0 for REF, 1 for the first ALT allele, and so on), None for a missing allele,
-    /// e.g. `[Some(1), None]` for `1/.`.
-    Called(Vec<Option<usize>>),
-}
+/// One sample's genotype (the GT FORMAT field): the allele indices in GT order (0 for REF, 1 for the first ALT
+/// allele, and so on), None for a missing allele. For example `[Some(0), Some(1)]` for `0/1`, `[Some(1), None]` for
+/// `1/.`, `[None, None]` for the diploid no-call `./.` and `[None]` for the haploid no-call `.`.
+pub type SampleGenotype = Vec<Option<usize>>;
 
 /// The fields of a TRGT VCF record that strict-lps uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,11 +91,7 @@ pub fn parse_genotype(genotype_text: &str, number_of_alleles: usize) -> Result<S
         }
         allele_indices.push(Some(allele_index));
     }
-    if allele_indices.iter().all(Option::is_none) {
-        Ok(SampleGenotype::NoCall)
-    } else {
-        Ok(SampleGenotype::Called(allele_indices))
-    }
+    Ok(allele_indices)
 }
 
 /// Returns an allele's sequence without its first base and in uppercase. TRGT VCF alleles start with one padding
@@ -168,27 +159,28 @@ mod tests {
 
     #[test]
     fn diploid_unphased_and_phased_genotypes() {
-        assert_eq!(parse_genotype("0/1", 2), Ok(SampleGenotype::Called(vec![Some(0), Some(1)])));
-        assert_eq!(parse_genotype("1|0", 2), Ok(SampleGenotype::Called(vec![Some(1), Some(0)])));
-        assert_eq!(parse_genotype("12/3", 13), Ok(SampleGenotype::Called(vec![Some(12), Some(3)])));
+        assert_eq!(parse_genotype("0/1", 2), Ok(vec![Some(0), Some(1)]));
+        assert_eq!(parse_genotype("1|0", 2), Ok(vec![Some(1), Some(0)]));
+        assert_eq!(parse_genotype("12/3", 13), Ok(vec![Some(12), Some(3)]));
     }
 
     #[test]
     fn haploid_genotype() {
-        assert_eq!(parse_genotype("1", 2), Ok(SampleGenotype::Called(vec![Some(1)])));
+        assert_eq!(parse_genotype("1", 2), Ok(vec![Some(1)]));
     }
 
     #[test]
     fn partial_genotypes_keep_the_missing_allele_in_its_place() {
-        assert_eq!(parse_genotype("1/.", 2), Ok(SampleGenotype::Called(vec![Some(1), None])));
-        assert_eq!(parse_genotype(".|0", 2), Ok(SampleGenotype::Called(vec![None, Some(0)])));
+        assert_eq!(parse_genotype("1/.", 2), Ok(vec![Some(1), None]));
+        assert_eq!(parse_genotype(".|0", 2), Ok(vec![None, Some(0)]));
     }
 
     #[test]
-    fn no_call_genotypes() {
-        assert_eq!(parse_genotype(".", 2), Ok(SampleGenotype::NoCall));
-        assert_eq!(parse_genotype("./.", 2), Ok(SampleGenotype::NoCall));
-        assert_eq!(parse_genotype(".|.", 2), Ok(SampleGenotype::NoCall));
+    fn no_call_genotypes_keep_their_number_of_alleles() {
+        assert_eq!(parse_genotype(".", 2), Ok(vec![None]));
+        assert_eq!(parse_genotype("./.", 2), Ok(vec![None, None]));
+        assert_eq!(parse_genotype(".|.", 2), Ok(vec![None, None]));
+        assert_eq!(parse_genotype("././.", 2), Ok(vec![None, None, None]));
     }
 
     #[test]
@@ -208,12 +200,7 @@ mod tests {
         assert_eq!(record.allele_sequences, vec![b"CAGCAG".to_vec(), b"CAG".to_vec(), b"CAGCAGCAG".to_vec()]);
         assert_eq!(
             record.sample_genotypes,
-            vec![
-                SampleGenotype::Called(vec![Some(0), Some(1)]),
-                SampleGenotype::Called(vec![Some(2)]),
-                SampleGenotype::NoCall,
-                SampleGenotype::Called(vec![Some(1), None]),
-            ]
+            vec![vec![Some(0), Some(1)], vec![Some(2)], vec![None], vec![Some(1), None]]
         );
     }
 
@@ -223,17 +210,14 @@ mod tests {
         let record = parse_trgt_vcf_record(line, 2).unwrap();
         assert_eq!(record.catalog_motifs, vec!["CAG", "T"]);
         assert_eq!(record.allele_sequences, vec![b"CAGCAGTTTT".to_vec()]);
-        assert_eq!(
-            record.sample_genotypes,
-            vec![SampleGenotype::Called(vec![Some(0), Some(0)]), SampleGenotype::NoCall]
-        );
+        assert_eq!(record.sample_genotypes, vec![vec![Some(0), Some(0)], vec![None]]);
     }
 
     #[test]
-    fn a_sample_column_that_leaves_out_gt_is_a_no_call() {
+    fn a_sample_column_that_leaves_out_gt_is_a_haploid_no_call() {
         let line = "chr1\t100\t.\tACAG\t.\t.\t.\tTRID=x;MOTIFS=CAG\tAL:GT\t3";
         let record = parse_trgt_vcf_record(line, 1).unwrap();
-        assert_eq!(record.sample_genotypes, vec![SampleGenotype::NoCall]);
+        assert_eq!(record.sample_genotypes, vec![vec![None]]);
     }
 
     #[test]

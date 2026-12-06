@@ -3,6 +3,7 @@ name = "strict-lps"
 version = "0.1.0"
 edition = "2021"
 description = "Strict longest pure segment (LPS) of each motif in each allele of a TRGT VCF, plus repeat units discovered outside the catalog motifs"
+license = "MIT"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

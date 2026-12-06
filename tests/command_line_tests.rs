@@ -116,6 +116,39 @@ fn only_cataloged_motifs_gives_the_catalog_rows_of_the_default_table_and_no_disc
 }
 
 #[test]
+fn a_record_in_which_no_sample_has_a_called_allele_gets_no_rows_in_either_mode() {
+    // In the fixture record 1-250-269-CAG, the samples' genotypes are ./., ., .|. and .
+    let vcf_text = fs::read_to_string(path_to_test_data_file("small_trgt.vcf")).unwrap();
+    assert!(vcf_text.contains("TRID=1-250-269-CAG;"));
+    for vcf_file_name in ["small_trgt.vcf", "small_trgt.vcf.gz"] {
+        let vcf_path = path_to_test_data_file(vcf_file_name);
+        for arguments in [vec![vcf_path.to_str().unwrap()], vec!["--only-cataloged-motifs", vcf_path.to_str().unwrap()]]
+        {
+            let table = run_strict_lps_and_get_its_output(&arguments);
+            assert!(!table.lines().any(|row| row.starts_with("1-250-269-CAG\t")), "{:?}:\n{}", arguments, table);
+            // The records before and after it still get their rows
+            assert!(table.lines().any(|row| row.starts_with("1-200-212-A\t")), "{:?}:\n{}", arguments, table);
+            assert!(table.lines().any(|row| row.starts_with("VC:1:300-357\t")), "{:?}:\n{}", arguments, table);
+        }
+    }
+}
+
+#[test]
+fn a_diploid_no_call_next_to_called_samples_is_written_as_two_dots_in_either_mode() {
+    // In the fixture record 1-100-115-CAG, S3's genotype is ./.
+    let vcf_path = path_to_test_data_file("small_trgt.vcf");
+    for arguments in [vec![vcf_path.to_str().unwrap()], vec!["--only-cataloged-motifs", vcf_path.to_str().unwrap()]] {
+        let table = run_strict_lps_and_get_its_output(&arguments);
+        assert!(
+            table.lines().any(|row| row == "1-100-115-CAG\tCAG\t5,4\t4,10\t.,.\t10"),
+            "{:?}:\n{}",
+            arguments,
+            table
+        );
+    }
+}
+
+#[test]
 fn an_argument_that_is_neither_an_existing_file_nor_a_sequence_is_an_error() {
     for argument in ["/this/path/does/not/exist.vcf", "ACGTNACGT", ""] {
         let output = run_strict_lps(&[argument]);

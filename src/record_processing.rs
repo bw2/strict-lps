@@ -29,7 +29,7 @@ pub fn format_header_line(sample_names: &[String]) -> String {
 }
 
 /// Appends one sample's value: the values of its alleles in GT order joined by ",", with "." for a missing allele,
-/// or a single "." for a no-call.
+/// like trgt-lps 0.11.0. So a diploid no-call (`./.`) gives ".,." and a haploid one (`.`) gives ".".
 ///
 /// Args:
 ///     output: the text to append to
@@ -40,18 +40,13 @@ pub fn append_sample_value(
     sample_genotype: &SampleGenotype,
     repeat_count_by_allele_index: &[u32],
 ) {
-    match sample_genotype {
-        SampleGenotype::NoCall => output.push('.'),
-        SampleGenotype::Called(allele_indices) => {
-            for (position_in_genotype, allele_index) in allele_indices.iter().enumerate() {
-                if position_in_genotype > 0 {
-                    output.push(',');
-                }
-                match allele_index {
-                    Some(allele_index) => write!(output, "{}", repeat_count_by_allele_index[*allele_index]).unwrap(),
-                    None => output.push('.'),
-                }
-            }
+    for (position_in_genotype, allele_index) in sample_genotype.iter().enumerate() {
+        if position_in_genotype > 0 {
+            output.push(',');
+        }
+        match allele_index {
+            Some(allele_index) => write!(output, "{}", repeat_count_by_allele_index[*allele_index]).unwrap(),
+            None => output.push('.'),
         }
     }
 }
@@ -77,19 +72,16 @@ fn append_output_row(
 /// Returns, for each allele of the record, whether any sample's genotype includes it.
 fn find_alleles_carried_by_any_sample(record: &TrgtVcfRecord) -> Vec<bool> {
     let mut is_allele_carried = vec![false; record.allele_sequences.len()];
-    for sample_genotype in &record.sample_genotypes {
-        if let SampleGenotype::Called(allele_indices) = sample_genotype {
-            for allele_index in allele_indices.iter().flatten() {
-                is_allele_carried[*allele_index] = true;
-            }
-        }
+    for allele_index in record.sample_genotypes.iter().flatten().flatten() {
+        is_allele_carried[*allele_index] = true;
     }
     is_allele_carried
 }
 
 /// Computes the output rows of one record.
 ///
-/// For each allele that some sample carries:
+/// A record in which no sample has a called allele gets no rows, like in trgt-lps 0.11.0. Otherwise, for each allele
+/// that some sample carries:
 /// 1. the strict LPS of each catalog motif (INFO/MOTIFS);
 /// 2. unless `only_cataloged_motifs` is set, the marking of every base covered by a copy of any catalog motif, and
 ///    the greedy search for repeat units in the unmarked bases.
@@ -104,11 +96,14 @@ fn find_alleles_carried_by_any_sample(record: &TrgtVcfRecord) -> Vec<bool> {
 ///     only_cataloged_motifs: write only the catalog motif rows and skip the marking and the search
 ///
 /// Returns:
-///     the rows, each ending with a newline
+///     the rows, each ending with a newline, or an empty string if no sample has a called allele
 pub fn compute_output_rows_for_record(record: &TrgtVcfRecord, only_cataloged_motifs: bool) -> String {
+    let is_allele_carried = find_alleles_carried_by_any_sample(record);
+    if !is_allele_carried.contains(&true) {
+        return String::new();
+    }
     let uppercase_catalog_motifs: Vec<Vec<u8>> =
         record.catalog_motifs.iter().map(|motif| motif.as_bytes().to_ascii_uppercase()).collect();
-    let is_allele_carried = find_alleles_carried_by_any_sample(record);
     let number_of_alleles = record.allele_sequences.len();
 
     // Alleles that no sample carries keep a value of 0, which is never printed
@@ -209,24 +204,18 @@ mod tests {
     #[test]
     fn sample_values_follow_the_genotype_order() {
         let repeat_count_by_allele_index = [13, 16, 3];
-        assert_eq!(
-            format_sample_value(&SampleGenotype::Called(vec![Some(0), Some(1)]), &repeat_count_by_allele_index),
-            "13,16"
-        );
-        assert_eq!(
-            format_sample_value(&SampleGenotype::Called(vec![Some(1), Some(0)]), &repeat_count_by_allele_index),
-            "16,13"
-        );
-        assert_eq!(
-            format_sample_value(&SampleGenotype::Called(vec![Some(2), None]), &repeat_count_by_allele_index),
-            "3,."
-        );
-        assert_eq!(
-            format_sample_value(&SampleGenotype::Called(vec![None, Some(2)]), &repeat_count_by_allele_index),
-            ".,3"
-        );
-        assert_eq!(format_sample_value(&SampleGenotype::Called(vec![Some(1)]), &repeat_count_by_allele_index), "16");
-        assert_eq!(format_sample_value(&SampleGenotype::NoCall, &repeat_count_by_allele_index), ".");
+        assert_eq!(format_sample_value(&vec![Some(0), Some(1)], &repeat_count_by_allele_index), "13,16");
+        assert_eq!(format_sample_value(&vec![Some(1), Some(0)], &repeat_count_by_allele_index), "16,13");
+        assert_eq!(format_sample_value(&vec![Some(2), None], &repeat_count_by_allele_index), "3,.");
+        assert_eq!(format_sample_value(&vec![None, Some(2)], &repeat_count_by_allele_index), ".,3");
+        assert_eq!(format_sample_value(&vec![Some(1)], &repeat_count_by_allele_index), "16");
+    }
+
+    #[test]
+    fn a_no_call_gives_one_dot_per_allele() {
+        assert_eq!(format_sample_value(&vec![None, None], &[13, 16]), ".,.");
+        assert_eq!(format_sample_value(&vec![None], &[13, 16]), ".");
+        assert_eq!(format_sample_value(&vec![None, None, None], &[13, 16]), ".,.,.");
     }
 
     #[test]
@@ -298,6 +287,33 @@ mod tests {
         );
         let record = parse_trgt_vcf_record(&line, 2).unwrap();
         assert_eq!(compute_output_rows_for_record(&record, false), "x\tCAG\t3,3\t3\nx\tGT\t5,2\t0\n");
+    }
+
+    #[test]
+    fn a_record_in_which_no_sample_has_a_called_allele_gets_no_rows_in_either_mode() {
+        // Every sample is a no-call, so neither catalog motif gets a row
+        let line = format!(
+            "chr1\t100\t.\tT{}\tT{}\t.\t.\tTRID=x;MOTIFS=CAG,AG\tGT\t./.\t.\t.|.",
+            "CAG".repeat(3),
+            "CAG".repeat(2)
+        );
+        let record = parse_trgt_vcf_record(&line, 3).unwrap();
+        assert_eq!(compute_output_rows_for_record(&record, false), "");
+        assert_eq!(compute_output_rows_for_record(&record, true), "");
+
+        // A record of a VCF without samples gets no rows either
+        let line_without_samples = format!("chr1\t100\t.\tT{}\t.\t.\t.\tTRID=x;MOTIFS=CAG", "CAG".repeat(3));
+        let record = parse_trgt_vcf_record(&line_without_samples, 0).unwrap();
+        assert_eq!(compute_output_rows_for_record(&record, false), "");
+        assert_eq!(compute_output_rows_for_record(&record, true), "");
+    }
+
+    #[test]
+    fn one_called_allele_in_one_sample_is_enough_for_a_record_to_get_rows() {
+        let line = format!("chr1\t100\t.\tT{}\t.\t.\t.\tTRID=x;MOTIFS=CAG\tGT\t./.\t.\t./0", "CAG".repeat(3));
+        let record = parse_trgt_vcf_record(&line, 3).unwrap();
+        assert_eq!(compute_output_rows_for_record(&record, false), "x\tCAG\t.,.\t.\t.,3\n");
+        assert_eq!(compute_output_rows_for_record(&record, true), "x\tCAG\t.,.\t.\t.,3\n");
     }
 
     #[test]

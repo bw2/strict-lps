@@ -4,8 +4,7 @@
 sample, the **strict longest pure segment (LPS)** of each motif: the largest number of consecutive exact copies of the
 motif, starting at any position in the allele. It writes a table in the format of
 [trgt-lps](https://github.com/PacificBiosciences/trgt-lps) 0.11.0, with one row per motif listed in `INFO/MOTIFS`
-(the small differences in the rows and in how no-calls are written are listed
-[below](#how-it-differs-from-trgt-lps-0110)).
+(how it differs from trgt-lps is described [below](#how-it-differs-from-trgt-lps-0110)).
 
 It also looks for other repeat units in the parts of each allele that the listed motifs don't cover (for example a
 run of C's that interrupts a CCCTT repeat), and adds a row for each unit it finds. The option
@@ -29,9 +28,8 @@ strict-lps <SEQUENCE>
 - `--threads N`: number of threads for a VCF (default 1, like trgt-lps). The output is the same for any number of
   threads. It has no effect for a sequence.
 - `--only-cataloged-motifs`: write only a row for each motif in `INFO/MOTIFS`, and skip the search for other repeat
-  units entirely (no marking, no search), which is faster. This gives one row per listed motif, like trgt-lps, except
-  that trgt-lps 0.11.0 leaves out records in which no sample has a called allele. It can't be used with a sequence,
-  which has no catalog motifs.
+  units entirely (no marking, no search), which is faster. This gives one row per listed motif, like trgt-lps. It
+  can't be used with a sequence, which has no catalog motifs.
 
 Build and run:
 
@@ -49,11 +47,14 @@ A tab-separated table on stdout:
 
 - a header line: `trid`, `motif`, then the VCF's sample names in order;
 - for each VCF record, one row per motif in `INFO/MOTIFS`, in that order, then one row per discovered repeat unit,
-  sorted by unit length and then alphabetically. The first column is `INFO/TRID`; the second is the motif or unit;
-- one column per sample. The value lists the sample's allele values in the order of its GT field, joined by `,`:
-  `13,16` for a diploid genotype, `5` for a haploid one, `3,.` when one allele is missing (`1/.`), and a single `.`
-  for a no-call (`./.` or `.`; trgt-lps 0.11.0 writes `.,.` for `./.`). Phased (`0|1`) and unphased (`0/1`)
-  genotypes are written the same way.
+  sorted by unit length and then alphabetically. The first column is `INFO/TRID`; the second is the motif or unit.
+  A record in which no sample has a called allele gets no rows, as in trgt-lps 0.11.0 (so a VCF without sample
+  columns gives only the header line);
+- one column per sample. The value lists the sample's allele values in the order of its GT field, joined by `,`,
+  with `.` for a missing allele, as trgt-lps 0.11.0 writes them: `13,16` for a diploid genotype, `5` for a haploid
+  one, `3,.` when one allele is missing (`1/.`). So a no-call gets one `.` per allele: `.,.` for a diploid no-call
+  (`./.`), `.` for a haploid one (`.`) and `.,.,.` for `././.`. Phased (`0|1`) and unphased (`0/1`) genotypes are
+  written the same way.
 
 Example (from `tests/data/small_trgt.vcf`):
 
@@ -182,8 +183,14 @@ for the HPRC256 alleles with the strict count:
   gets 10 where there are 11 consecutive copies).
 - **It searches the VCF padding base too**, which can add one copy; `strict-lps` drops it.
 - **It reports only the listed motifs**, like `strict-lps --only-cataloged-motifs`.
-- **It leaves out records in which no sample has a called allele**; `strict-lps` writes their rows with `.` values.
-- **It writes `.,.` for a diploid no-call (`./.`)**, where `strict-lps` writes a single `.`.
+- **It writes `0` for a sample whose column leaves out the GT field**, and counts that sample as called; `strict-lps`
+  writes `.` and counts it as a no-call. TRGT always writes GT, so this comes up only in edited VCFs.
+- **It also leaves out a record when no sample's first GT allele is called**, so a record whose only called alleles
+  follow a missing one (`./0`, `.|1`) gets no rows from trgt-lps; `strict-lps` writes them. The HPRC256 TRGT calls
+  have no such genotype.
+
+Otherwise both tools write no-calls the same way (one `.` per allele in the GT field), and both leave out records in
+which no sample has a called allele.
 
 Over 3.3 billion comparisons of an HPRC256 sample allele with a locus's motif (an allele of a variation cluster record
 is compared once for each locus in the cluster), trgt-lps's value equals the strict count (with the padding base) for
@@ -265,8 +272,13 @@ cargo test
 ```
 
 Unit tests cover the strict count (including self-overlapping motifs and runs split by an interruption), marking,
-the search's thresholds and tie-breaks, the values of discovered units, genotype parsing, output formatting and
-sequence input. Integration tests run the binary on the fixture VCFs in `tests/data` (plain text, and bgzip made of
-several gzip members, also read through a pipe) and compare the output with `tests/data/small_trgt.expected.tsv`,
-and run it on sequences, including lowercase ones, sequences without a repeat, and arguments that are neither a
-file nor a sequence.
+the search's thresholds and tie-breaks, the values of discovered units, genotype parsing, output formatting
+(including no-calls and records in which no sample has a called allele) and sequence input. Integration tests run
+the binary on the fixture VCFs in `tests/data` (plain text, and bgzip made of several gzip members, also read through
+a pipe) and compare the output with `tests/data/small_trgt.expected.tsv`, check that the fixture record in which
+every sample is a no-call gets no rows in either mode, and run it on sequences, including lowercase ones, sequences
+without a repeat, and arguments that are neither a file nor a sequence.
+
+## License
+
+`strict-lps` is released under the MIT license (see [LICENSE](LICENSE)).
