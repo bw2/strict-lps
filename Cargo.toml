@@ -1,0 +1,10 @@
+[package]
+name = "strict-lps"
+version = "0.1.0"
+edition = "2021"
+description = "Strict longest pure segment (LPS) of each motif in each allele of a TRGT VCF, plus repeat units discovered outside the catalog motifs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+rayon = "1"
