@@ -32,9 +32,8 @@ struct CommandLineArguments {
     #[arg(long)]
     only_cataloged_motifs: bool,
 
-    /// A TRGT VCF (plain text, gzip or bgzip), or a nucleotide sequence made of A, C, G and T (lowercase is accepted
-    /// and uppercased). For a sequence, prints the repeat whose strict run covers the most bases, as the unit, " x "
-    /// and its number of copies (e.g. "CAG x 12"), or "no repeat found"
+    /// A TRGT VCF (plain text, gzip or bgzip), or a nucleotide sequence made of A, C, G and T (lowercase or
+    /// uppercase)
     trgt_vcf_or_sequence: String,
 }
 
