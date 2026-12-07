@@ -1,15 +1,13 @@
 # strict-lps
 
-`strict-lps` reads a [TRGT](https://github.com/PacificBiosciences/trgt) VCF and reports, for each allele of each
-sample, the **strict longest pure segment (LPS)** of each motif: the largest number of consecutive exact copies of the
-motif, starting anywhere in the allele. Its output has the same format as
+`strict-lps` reads a [TRGT](https://github.com/PacificBiosciences/trgt) VCF and ouptuts the **strict longest pure segment (LPS)** of each motif within each allele in each
+sample. It computes the LPS as the largest number of consecutive exact copies of the motif, starting anywhere in the allele. Its output has the same format as
 [trgt-lps](https://github.com/PacificBiosciences/trgt-lps) 0.11.0, but unlike trgt-lps it never joins runs across an
 interruption (see [below](#differences-from-trgt-lps-0110)).
 
-Besides the catalog motifs (the motifs in `INFO/MOTIFS`), it reports repeat units that it finds in the parts of each
-allele that no copy of a catalog motif covers, such as a run of C's that interrupts a CCCTT repeat.
+Besides computing the LPS of each annotated motif (the motifs listed in `INFO/MOTIFS`), it also looks for and reports the LPS counts of novel motifs that span at least 3+ repeats and at least 9bp of sections of the allele sequence not covered by repeats of the annotated motifs. This additional motif discovery can be disabled by specifying `--only-cataloged-motifs`.
 
-Given a DNA sequence instead of a VCF, it prints the repeat that covers the most bases of the sequence.
+For easier testing, it also allows a DNA sequence to be provided as input on the command-line instead of the VCF path.
 
 ## Installation
 
