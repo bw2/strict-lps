@@ -16,6 +16,8 @@ With [Rust](https://www.rust-lang.org/tools/install) 1.87 or later installed:
 cargo install --git https://github.com/bw2/strict-lps
 ```
 
+Prebuilt binaries for Linux (x86_64) and macOS are also available on the [Releases page](https://github.com/bw2/strict-lps/releases/latest).
+
 ## Usage
 
 ```
