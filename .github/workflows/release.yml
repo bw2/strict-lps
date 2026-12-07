@@ -1,0 +1,91 @@
+name: Release binaries
+
+# When a version tag such as v0.1 is pushed, builds strict-lps for Linux and macOS, checks that each binary gives the
+# expected table for the test VCF, and attaches the binaries to the GitHub release for that tag, creating the release
+# if it doesn't exist yet. To rebuild the binaries of an existing tag, run this workflow by hand with that tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and release, e.g. v0.1"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Install the musl target, which gives a static binary that runs on any x86_64 Linux distribution
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Check that the binary is static and gives the expected table for the test VCF
+        run: |
+          cp target/x86_64-unknown-linux-musl/release/strict-lps strict-lps-linux-x86_64
+          file strict-lps-linux-x86_64
+          ./strict-lps-linux-x86_64 tests/data/small_trgt.vcf | diff - tests/data/small_trgt.expected.tsv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strict-lps-linux-x86_64
+          path: strict-lps-linux-x86_64
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - name: Install the Apple Silicon and Intel targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build for both and combine the two into one universal binary
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output strict-lps-macos \
+            target/aarch64-apple-darwin/release/strict-lps target/x86_64-apple-darwin/release/strict-lps
+          lipo -info strict-lps-macos
+      - name: Check that the binary gives the expected table for the test VCF
+        run: ./strict-lps-macos tests/data/small_trgt.vcf | diff - tests/data/small_trgt.expected.tsv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strict-lps-macos
+          path: strict-lps-macos
+
+  release:
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Create the release if it doesn't exist yet, then attach the binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            cat > release_notes.md <<'EOF'
+          Prebuilt binaries:
+
+          - `strict-lps-linux-x86_64`: a static binary for any x86_64 Linux distribution
+          - `strict-lps-macos`: a universal binary for Apple Silicon and Intel Macs
+
+          After downloading, make the file executable with `chmod +x`. On macOS, a binary downloaded with a web browser is
+          blocked until you run `xattr -d com.apple.quarantine strict-lps-macos`; one downloaded with `curl -L -O` is not.
+          EOF
+            gh release create "$RELEASE_TAG" --verify-tag --title "strict-lps $RELEASE_TAG" --notes-file release_notes.md
+          fi
+          gh release upload "$RELEASE_TAG" strict-lps-linux-x86_64 strict-lps-macos --clobber
