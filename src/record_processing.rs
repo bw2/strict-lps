@@ -159,6 +159,10 @@ pub fn compute_output_rows_for_record(record: &TrgtVcfRecord, only_known_motifs:
     // to one; this filter keeps that rule explicit
     let mut discovered_units_to_report: Vec<Vec<u8>> =
         discovered_units.into_iter().filter(|unit| !uppercase_catalog_motifs.contains(unit)).collect();
+    // Most records have no discovered units, and then there is nothing to count in the alleles
+    if discovered_units_to_report.is_empty() {
+        return output_rows;
+    }
     discovered_units_to_report.sort_by(|unit1, unit2| unit1.len().cmp(&unit2.len()).then_with(|| unit1.cmp(unit2)));
     let unit_searcher = MultiplePatternSearcher::new(&discovered_units_to_report);
     let mut repeat_count_by_unit_and_allele_index =

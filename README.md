@@ -1,5 +1,17 @@
 # strict-lps
 
+[![Release binaries](https://github.com/bw2/strict-lps/actions/workflows/release.yml/badge.svg)](https://github.com/bw2/strict-lps/actions/workflows/release.yml)
+[![Docker Build](https://github.com/bw2/strict-lps/actions/workflows/docker.yml/badge.svg)](https://github.com/bw2/strict-lps/actions/workflows/docker.yml)
+
+Latest docker images:
+
+```
+strict-lps only:
+   weisburd/strict-lps@sha256:cd19500755d2825d0d9740fc2fbb0763919a3bb6121a3cf70accc8186e3b2da9
+strict-lps + TRGT + TRGT-LPS + str-analysis scripts:
+   weisburd/str-analysis-with-trgt@sha256:157643a62791355d171f41cac180bd32241a86c81de30e3faece9c1ed64c253e
+```
+
 `strict-lps` reads a [TRGT](https://github.com/PacificBiosciences/trgt) VCF and outputs the **strict longest pure segment (LPS)** for each motif within each allele in each
 sample. It defines the LPS as the largest number of consecutive exact copies of the motif, starting anywhere in the allele. Its output has the same format as
 [TRGT-LPS](https://github.com/PacificBiosciences/trgt-lps) 0.11.0, but unlike TRGT-LPS it never joins runs across an interruption (see [below](#differences-from-trgt-lps-v0110)).
