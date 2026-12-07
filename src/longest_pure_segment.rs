@@ -95,19 +95,6 @@ pub fn compute_longest_run_of_consecutive_copies(copy_start_positions: &[usize],
     longest_run_length
 }
 
-/// Returns the strict longest pure segment (LPS) of a motif in a sequence: the largest number of consecutive exact
-/// copies of the motif, starting at any position.
-///
-/// Args:
-///     sequence: the uppercase sequence to search
-///     motif: the uppercase motif
-///
-/// Returns:
-///     the number of copies, 0 if the motif is empty or doesn't occur
-pub fn compute_longest_pure_segment_repeat_count(sequence: &[u8], motif: &[u8]) -> u32 {
-    compute_longest_run_of_consecutive_copies(&find_all_occurrence_start_positions(sequence, motif), motif.len())
-}
-
 /// Sets to true every base covered by one of the given copies of a motif. Copies may overlap.
 ///
 /// Args:
@@ -191,6 +178,12 @@ pub fn compute_longest_pure_segment_repeat_counts_in_unmarked_stretches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Returns the strict LPS of a motif in a sequence the way compute_output_rows_for_record computes it for a
+    /// catalog motif: the longest run among all of the motif's copies.
+    fn compute_longest_pure_segment_repeat_count(sequence: &[u8], motif: &[u8]) -> u32 {
+        compute_longest_run_of_consecutive_copies(&find_all_occurrence_start_positions(sequence, motif), motif.len())
+    }
 
     fn find_all_occurrence_start_positions_by_comparing_every_window(sequence: &[u8], pattern: &[u8]) -> Vec<usize> {
         if pattern.is_empty() || pattern.len() > sequence.len() {

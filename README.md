@@ -32,7 +32,7 @@ strict-lps <SEQUENCE>
 - `--only-known-motifs`: report only the catalog motifs, like trgt-lps, and skip the search for other repeat
   units, which is faster. Not allowed with a sequence.
 - `--output FILE`: write the output to this file instead of stdout, gzip-compressed if the name ends in `.gz`. A run
-  that fails partway deletes the partial file.
+  that fails partway deletes the partial file, unless `FILE` is a device, a named pipe or a symlink.
 
 ### Cloud storage
 

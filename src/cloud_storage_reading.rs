@@ -86,6 +86,22 @@ impl Read for CloudStorageObjectReader {
     }
 }
 
+/// Returns the environment variables whose names start with the prefix, with lowercase names, which is the form
+/// object_store parses into configuration keys. Variables whose name or value isn't valid UTF-8 are skipped.
+///
+/// Args:
+///     prefix: the name prefix, e.g. "AWS_"
+///
+/// Returns:
+///     (lowercase name, value) pairs
+fn read_environment_variables_starting_with(prefix: &str) -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, _)| name.starts_with(prefix))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect()
+}
+
 /// Opens a gs:// or s3:// object for reading from start to end.
 ///
 /// Args:
@@ -103,18 +119,32 @@ pub fn open_cloud_storage_object_for_reading(url: &str) -> Result<CloudStorageOb
         .map_err(|error| format!("could not start the runtime for reading {}: {}", url, error))?;
     // object_store's default 30-second request timeout lasts until the whole response has been read, and the object is
     // read in one request for as long as processing it takes, so that timeout is turned off (the 5-second timeout for
-    // connecting stays). These options replace any client options set through AWS_* or GOOGLE_* variables.
+    // connecting stays). The AWS_* or GOOGLE_* variables are applied after it, as object_store's from_env would apply
+    // them, so that client settings such as AWS_ALLOW_HTTP still take effect.
     let client_options = ClientOptions::new().with_timeout_disabled();
     let object_store: Box<dyn ObjectStore> = match scheme {
-        "gs" => Box::new(
-            GoogleCloudStorageBuilder::from_env()
-                .with_bucket_name(bucket)
-                .with_client_options(client_options)
-                .build()
-                .map_err(|error| format!("could not set up reading {}: {}", url, error))?,
-        ),
+        "gs" => {
+            let mut builder = GoogleCloudStorageBuilder::new().with_client_options(client_options);
+            for (lowercase_name, value) in read_environment_variables_starting_with("GOOGLE_") {
+                if let Ok(config_key) = lowercase_name.parse() {
+                    builder = builder.with_config(config_key, value);
+                }
+            }
+            Box::new(
+                builder
+                    .with_bucket_name(bucket)
+                    .build()
+                    .map_err(|error| format!("could not set up reading {}: {}", url, error))?,
+            )
+        }
         "s3" => {
-            let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket).with_client_options(client_options);
+            let mut builder = AmazonS3Builder::new().with_client_options(client_options);
+            for (lowercase_name, value) in read_environment_variables_starting_with("AWS_") {
+                if let Ok(config_key) = lowercase_name.parse() {
+                    builder = builder.with_config(config_key, value);
+                }
+            }
+            builder = builder.with_bucket_name(bucket);
             // object_store doesn't follow S3's redirect to the region of the bucket, so look the region up first,
             // unless an endpoint other than AWS's is configured. If the lookup fails, the configured region is used.
             let uses_endpoint_other_than_aws = [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint]

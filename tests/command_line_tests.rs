@@ -275,6 +275,29 @@ fn an_error_after_the_output_file_was_created_deletes_it() {
 
 #[cfg(unix)]
 #[test]
+fn an_error_after_writing_through_a_symlink_leaves_the_symlink_in_place() {
+    let vcf_path = path_in_temporary_directory("bad_genotype_for_symlink.vcf");
+    fs::write(
+        &vcf_path,
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+         chr1\t100\t.\tACAG\t.\t.\t.\tTRID=x;MOTIFS=CAG\tGT\t0/1\n",
+    )
+    .unwrap();
+    let symlink_target_path = path_in_temporary_directory("symlink_target.tsv");
+    let symlink_path = path_in_temporary_directory("output_symlink.tsv");
+    fs::write(&symlink_target_path, "").unwrap();
+    std::os::unix::fs::symlink(&symlink_target_path, &symlink_path).unwrap();
+    let output = run_strict_lps(&["--output", symlink_path.to_str().unwrap(), vcf_path.to_str().unwrap()]);
+    let symlink_is_still_there = fs::symlink_metadata(&symlink_path).is_ok();
+    fs::remove_file(&vcf_path).unwrap();
+    let _ = fs::remove_file(&symlink_path);
+    fs::remove_file(&symlink_target_path).unwrap();
+    assert!(!output.status.success());
+    assert!(symlink_is_still_there, "the failed run deleted the symlink named by --output");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_vcf_that_cannot_be_opened_leaves_an_existing_output_file_untouched() {
     use std::os::unix::fs::PermissionsExt;
     let output_path = path_in_temporary_directory("existing_output.tsv");

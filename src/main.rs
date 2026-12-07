@@ -138,7 +138,8 @@ fn describe_argument_that_is_neither_a_file_nor_a_sequence(argument: &str) -> St
 }
 
 /// Reads a TRGT VCF and writes the output table. If an output file was given and an error stops the run after the
-/// file was created, the file is deleted, so that no partial table is left behind.
+/// file was created, the file is deleted, so that no partial table is left behind, unless the output path was a
+/// device, a named pipe or a symlink before the run.
 fn process_vcf(
     vcf_path_or_url: &str,
     threads: u32,
@@ -159,10 +160,17 @@ fn process_vcf(
     // The VCF is opened before the output file is created, so that a VCF that can't be read leaves an existing
     // output file untouched
     let vcf_reader = open_vcf_for_reading(vcf_path_or_url)?;
+    // Only a regular file, or one this run creates, may be deleted on failure. Deleting a device such as /dev/null, a
+    // named pipe or a symlink would remove something the run didn't make.
+    let output_path_to_delete_on_failure =
+        output_path.filter(|output_path| match std::fs::symlink_metadata(output_path) {
+            Ok(metadata) => metadata.is_file(),
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        });
     let output_writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE_IN_BYTES, OutputDestination::open(output_path)?);
     let result = write_output_table(vcf_reader, vcf_path_or_url, &thread_pool, only_known_motifs, output_writer);
     if result.is_err() {
-        if let Some(output_path) = output_path {
+        if let Some(output_path) = output_path_to_delete_on_failure {
             // The run already failed, so a failure to delete the partial file adds nothing to report
             let _ = std::fs::remove_file(output_path);
         }
