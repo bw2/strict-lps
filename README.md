@@ -102,9 +102,9 @@ be 0, 1 or 2.
 
 Records are processed in batches, so memory use doesn't grow with the size of the VCF.
 
-## Differences from trgt-lps 0.11.0
+## Differences from TRGT-LPS v0.11.0
 
-Although the source code of trgt-lps isn't public, running it on edited VCF records showed that it:
+Although the source code of [trgt-lps](https://github.com/PacificBiosciences/trgt-lps) isn't public, running it on edited VCF records showed that it:
 
 - **Joins runs across interruptions**, and at long motifs across single substitutions. For example, `CCCTT x25, CCTT, CCCTT x25`
   gets 50 from trgt-lps and 25 from `strict-lps`. At 
