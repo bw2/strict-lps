@@ -119,7 +119,7 @@ The code in
 [`calculateLPS.py`](https://github.com/ZuchnerLab/AoU_TRs_PLVI_Manuscript/blob/main/scripts/calculateLPS.py)
 (`_find_top_lps_for_allele`):
 
-- **Reports only one motif per allele, usually the one with the longest run**: it reports the LPS of the motif with the longest stretch of repeats in an allele, not necessarily the catalog motif. In contrast, `strict-lps` reports the LPS for every catalog motif as well as any novel motifs.
+- **Reports only one motif per allele**: it reports the LPS of the motif with the longest stretch of repeats in an allele, not necessarily of the catalog motif. In contrast, `strict-lps` reports the LPS for every catalog motif as well as any novel motifs.
 - **Reports length in bases**: outputs the length in bases, while `strict-lps` outputs the number of repeats.
 - **Finds runs with leftmost, non-overlapping regular expression matches**: this can miss a copy of a motif that overlaps itself. For example, in `ATATATATAATATAATATA` it finds 2 consecutive ATATA copies instead of 3.
 
