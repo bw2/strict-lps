@@ -1,10 +1,11 @@
-//! Opening a TRGT VCF (plain text, gzip or bgzip) and parsing its header and records.
+//! Opening a TRGT VCF (plain text, gzip or bgzip; local, gs:// or s3://) and parsing its header and records.
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::Path;
 
 use flate2::read::MultiGzDecoder;
+
+use crate::cloud_storage_reading::{is_cloud_storage_url, open_cloud_storage_object_for_reading};
 
 /// The first two bytes of every gzip file, bgzip included.
 const GZIP_MAGIC_BYTES: [u8; 2] = [0x1f, 0x8b];
@@ -29,21 +30,30 @@ pub struct TrgtVcfRecord {
     pub sample_genotypes: Vec<SampleGenotype>,
 }
 
-/// Opens a VCF for reading line by line. A file that starts with the gzip magic bytes is read with a decoder that
-/// reads every gzip member, which bgzip files need; anything else is read as plain text. The file is read only
-/// forward, so a named pipe works too.
+/// Opens a VCF for reading line by line: a local file, or a gs:// or s3:// object. A file that starts with the gzip
+/// magic bytes is read with a decoder that reads every gzip member, which bgzip files need; anything else is read as
+/// plain text. The file is read only forward, so a named pipe works too.
 ///
 /// Args:
-///     path: the VCF path
+///     path_or_url: the VCF's local path, or its gs:// or s3:// URL
 ///
 /// Returns:
-///     a buffered reader of the uncompressed text
-pub fn open_vcf_for_reading(path: &Path) -> io::Result<Box<dyn BufRead>> {
-    let mut file = File::open(path)?;
+///     a buffered reader of the uncompressed text, or an error message
+pub fn open_vcf_for_reading(path_or_url: &str) -> Result<Box<dyn BufRead>, String> {
+    let file: Box<dyn Read> = if is_cloud_storage_url(path_or_url) {
+        Box::new(open_cloud_storage_object_for_reading(path_or_url)?)
+    } else {
+        Box::new(File::open(path_or_url).map_err(|error| format!("could not open {}: {}", path_or_url, error))?)
+    };
+    decompress_if_gzip(file).map_err(|error| format!("could not read {}: {}", path_or_url, error))
+}
+
+/// Returns a buffered reader of a file's uncompressed text, decompressing it if it starts with the gzip magic bytes.
+fn decompress_if_gzip(mut file: Box<dyn Read>) -> io::Result<Box<dyn BufRead>> {
     let mut first_bytes = Vec::with_capacity(GZIP_MAGIC_BYTES.len());
     (&mut file).take(GZIP_MAGIC_BYTES.len() as u64).read_to_end(&mut first_bytes)?;
     let is_gzip = first_bytes == GZIP_MAGIC_BYTES;
-    // The bytes already read go back in front of the rest, since a pipe can't be rewound
+    // The bytes already read go back in front of the rest, since a pipe or a download can't be rewound
     let whole_file = io::Cursor::new(first_bytes).chain(file);
     if is_gzip {
         Ok(Box::new(BufReader::with_capacity(

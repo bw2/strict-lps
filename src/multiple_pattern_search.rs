@@ -177,7 +177,7 @@ mod tests {
         let searcher = MultiplePatternSearcher::new(&patterns);
         let sequence = b"CAGCAGCAG";
         assert_eq!(find_occurrences_by_pattern(&searcher, sequence, 1, 8), vec![vec![3], vec![2, 5]]);
-        assert_eq!(find_occurrences_by_pattern(&searcher, sequence, 4, 4), vec![vec![], vec![]]);
+        assert_eq!(find_occurrences_by_pattern(&searcher, sequence, 4, 4), vec![Vec::<usize>::new(), Vec::new()]);
     }
 
     #[test]

@@ -83,21 +83,21 @@ fn find_alleles_carried_by_any_sample(record: &TrgtVcfRecord) -> Vec<bool> {
 /// A record in which no sample has a called allele gets no rows, like in trgt-lps 0.11.0. Otherwise, for each allele
 /// that some sample carries:
 /// 1. the strict LPS of each catalog motif (INFO/MOTIFS);
-/// 2. unless `only_cataloged_motifs` is set, the marking of every base covered by a copy of any catalog motif, and
+/// 2. unless `only_known_motifs` is set, the marking of every base covered by a copy of any catalog motif, and
 ///    the greedy search for repeat units in the unmarked bases.
 ///
-/// The rows are one per catalog motif in INFO/MOTIFS order, then, unless `only_cataloged_motifs` is set, one per
+/// The rows are one per catalog motif in INFO/MOTIFS order, then, unless `only_known_motifs` is set, one per
 /// discovered unit (the union over all carried alleles, leaving out units equal to a catalog motif), sorted by unit
 /// length and then by the unit itself. A discovered unit's value in an allele is its strict LPS counting only copies
 /// that lie entirely in bases no catalog motif copy covers.
 ///
 /// Args:
 ///     record: the parsed record
-///     only_cataloged_motifs: write only the catalog motif rows and skip the marking and the search
+///     only_known_motifs: write only the catalog motif rows and skip the marking and the search
 ///
 /// Returns:
 ///     the rows, each ending with a newline, or an empty string if no sample has a called allele
-pub fn compute_output_rows_for_record(record: &TrgtVcfRecord, only_cataloged_motifs: bool) -> String {
+pub fn compute_output_rows_for_record(record: &TrgtVcfRecord, only_known_motifs: bool) -> String {
     let is_allele_carried = find_alleles_carried_by_any_sample(record);
     if !is_allele_carried.contains(&true) {
         return String::new();
@@ -116,16 +116,16 @@ pub fn compute_output_rows_for_record(record: &TrgtVcfRecord, only_cataloged_mot
             continue;
         }
         let mut is_marked_by_catalog_motif_copy =
-            vec![false; if only_cataloged_motifs { 0 } else { allele_sequence.len() }];
+            vec![false; if only_known_motifs { 0 } else { allele_sequence.len() }];
         for (motif_index, motif) in uppercase_catalog_motifs.iter().enumerate() {
             let copy_start_positions = find_all_occurrence_start_positions(allele_sequence, motif);
             repeat_count_by_catalog_motif_and_allele_index[motif_index][allele_index] =
                 compute_longest_run_of_consecutive_copies(&copy_start_positions, motif.len());
-            if !only_cataloged_motifs {
+            if !only_known_motifs {
                 mark_bases_covered_by_copies(&mut is_marked_by_catalog_motif_copy, &copy_start_positions, motif.len());
             }
         }
-        if only_cataloged_motifs {
+        if only_known_motifs {
             continue;
         }
         let unmarked_stretches = find_unmarked_stretches(&is_marked_by_catalog_motif_copy);
@@ -151,7 +151,7 @@ pub fn compute_output_rows_for_record(record: &TrgtVcfRecord, only_cataloged_mot
             repeat_count_by_allele_index,
         );
     }
-    if only_cataloged_motifs {
+    if only_known_motifs {
         return output_rows;
     }
 

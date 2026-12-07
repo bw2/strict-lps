@@ -2,10 +2,17 @@
 name = "strict-lps"
 version = "0.1.0"
 edition = "2021"
+# The oldest Rust version strict-lps has been built and tested with. Resolver 3 picks dependency versions that support it.
+rust-version = "1.87"
+resolver = "3"
 description = "Strict longest pure segment (LPS) of each motif in each allele of a TRGT VCF, plus repeat units discovered outside the catalog motifs"
 license = "MIT"
 
 [dependencies]
+bytes = "1"
 clap = { version = "4", features = ["derive"] }
 flate2 = "1"
+futures = "0.3"
+object_store = { version = "0.14", default-features = false, features = ["aws", "gcp"] }
 rayon = "1"
+tokio = { version = "1", features = ["rt"] }

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -91,27 +91,24 @@ fn several_threads_give_the_same_table() {
 }
 
 #[test]
-fn only_cataloged_motifs_gives_the_catalog_rows_of_the_default_table_and_no_discovered_rows() {
+fn only_known_motifs_gives_the_catalog_rows_of_the_default_table_and_no_discovered_rows() {
     let trid_and_catalog_motif_pairs = read_trid_and_catalog_motif_pairs_from_fixture_vcf();
     for vcf_file_name in ["small_trgt.vcf", "small_trgt.vcf.gz"] {
         let vcf_path = path_to_test_data_file(vcf_file_name);
         let default_table = run_strict_lps_and_get_its_output(&[vcf_path.to_str().unwrap()]);
-        let only_cataloged_motifs_table =
-            run_strict_lps_and_get_its_output(&["--only-cataloged-motifs", vcf_path.to_str().unwrap()]);
+        let only_known_motifs_table =
+            run_strict_lps_and_get_its_output(&["--only-known-motifs", vcf_path.to_str().unwrap()]);
 
         let mut default_table_lines = default_table.lines();
         let header_line = default_table_lines.next().unwrap();
         let catalog_rows_of_default_table: Vec<&str> =
             default_table_lines.filter(|row| is_catalog_row(row, &trid_and_catalog_motif_pairs)).collect();
         let expected_table = format!("{}\n{}\n", header_line, catalog_rows_of_default_table.join("\n"));
-        assert_eq!(only_cataloged_motifs_table, expected_table);
+        assert_eq!(only_known_motifs_table, expected_table);
 
-        // The default table has discovered rows, and the --only-cataloged-motifs table has none
+        // The default table has discovered rows, and the --only-known-motifs table has none
         assert!(default_table.lines().skip(1).any(|row| !is_catalog_row(row, &trid_and_catalog_motif_pairs)));
-        assert!(only_cataloged_motifs_table
-            .lines()
-            .skip(1)
-            .all(|row| is_catalog_row(row, &trid_and_catalog_motif_pairs)));
+        assert!(only_known_motifs_table.lines().skip(1).all(|row| is_catalog_row(row, &trid_and_catalog_motif_pairs)));
     }
 }
 
@@ -122,8 +119,7 @@ fn a_record_in_which_no_sample_has_a_called_allele_gets_no_rows_in_either_mode()
     assert!(vcf_text.contains("TRID=1-250-269-CAG;"));
     for vcf_file_name in ["small_trgt.vcf", "small_trgt.vcf.gz"] {
         let vcf_path = path_to_test_data_file(vcf_file_name);
-        for arguments in [vec![vcf_path.to_str().unwrap()], vec!["--only-cataloged-motifs", vcf_path.to_str().unwrap()]]
-        {
+        for arguments in [vec![vcf_path.to_str().unwrap()], vec!["--only-known-motifs", vcf_path.to_str().unwrap()]] {
             let table = run_strict_lps_and_get_its_output(&arguments);
             assert!(!table.lines().any(|row| row.starts_with("1-250-269-CAG\t")), "{:?}:\n{}", arguments, table);
             // The records before and after it still get their rows
@@ -137,7 +133,7 @@ fn a_record_in_which_no_sample_has_a_called_allele_gets_no_rows_in_either_mode()
 fn a_diploid_no_call_next_to_called_samples_is_written_as_two_dots_in_either_mode() {
     // In the fixture record 1-100-115-CAG, S3's genotype is ./.
     let vcf_path = path_to_test_data_file("small_trgt.vcf");
-    for arguments in [vec![vcf_path.to_str().unwrap()], vec!["--only-cataloged-motifs", vcf_path.to_str().unwrap()]] {
+    for arguments in [vec![vcf_path.to_str().unwrap()], vec!["--only-known-motifs", vcf_path.to_str().unwrap()]] {
         let table = run_strict_lps_and_get_its_output(&arguments);
         assert!(
             table.lines().any(|row| row == "1-100-115-CAG\tCAG\t5,4\t4,10\t.,.\t10"),
@@ -200,12 +196,12 @@ fn threads_have_no_effect_on_a_sequence() {
 }
 
 #[test]
-fn only_cataloged_motifs_with_a_sequence_is_an_error() {
-    let output = run_strict_lps(&["--only-cataloged-motifs", "TTCAGCAGCAGCAGCAGTT"]);
+fn only_known_motifs_with_a_sequence_is_an_error() {
+    let output = run_strict_lps(&["--only-known-motifs", "TTCAGCAGCAGCAGCAGTT"]);
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     let error_message = String::from_utf8_lossy(&output.stderr);
-    assert!(error_message.contains("--only-cataloged-motifs can't be used with a sequence"), "{}", error_message);
+    assert!(error_message.contains("--only-known-motifs can't be used with a sequence"), "{}", error_message);
 }
 
 #[test]
@@ -219,6 +215,105 @@ fn a_genotype_that_refers_to_a_missing_allele_is_an_error_that_names_the_line() 
     assert!(!output.status.success());
     let error_message = String::from_utf8_lossy(&output.stderr);
     assert!(error_message.contains("line 2") && error_message.contains("allele 1"), "{}", error_message);
+}
+
+fn path_in_temporary_directory(file_name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("strict_lps_command_line_test_{}_{}", std::process::id(), file_name))
+}
+
+#[test]
+fn output_to_a_tsv_file_gives_the_expected_table_and_nothing_on_stdout() {
+    let vcf_path = path_to_test_data_file("small_trgt.vcf.gz");
+    let output_path = path_in_temporary_directory("output.tsv");
+    let output = run_strict_lps(&["--output", output_path.to_str().unwrap(), vcf_path.to_str().unwrap()]);
+    let table = fs::read_to_string(&output_path).unwrap();
+    fs::remove_file(&output_path).unwrap();
+    assert!(output.status.success(), "strict-lps failed: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stdout.is_empty());
+    assert_eq!(table, read_expected_table());
+}
+
+#[test]
+fn output_to_a_tsv_gz_file_gives_the_expected_table_gzipped() {
+    let vcf_path = path_to_test_data_file("small_trgt.vcf");
+    let output_path = path_in_temporary_directory("output.tsv.gz");
+    let output = run_strict_lps(&["--output", output_path.to_str().unwrap(), vcf_path.to_str().unwrap()]);
+    let compressed_table = fs::read(&output_path).unwrap();
+    fs::remove_file(&output_path).unwrap();
+    assert!(output.status.success(), "strict-lps failed: {}", String::from_utf8_lossy(&output.stderr));
+    let mut table = String::new();
+    flate2::read::MultiGzDecoder::new(&compressed_table[..]).read_to_string(&mut table).unwrap();
+    assert_eq!(table, read_expected_table());
+}
+
+#[test]
+fn output_to_a_file_works_for_a_sequence() {
+    let output_path = path_in_temporary_directory("sequence_output.tsv");
+    let output = run_strict_lps(&["--output", output_path.to_str().unwrap(), "TTCAGCAGCAGCAGCAGTT"]);
+    let text = fs::read_to_string(&output_path).unwrap();
+    fs::remove_file(&output_path).unwrap();
+    assert!(output.status.success(), "strict-lps failed: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(text, "CAG x 5\n");
+}
+
+#[test]
+fn an_error_after_the_output_file_was_created_deletes_it() {
+    // The header line is written before the record with the bad genotype is reached
+    let vcf_path = path_in_temporary_directory("bad_genotype.vcf");
+    fs::write(
+        &vcf_path,
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+         chr1\t100\t.\tACAG\t.\t.\t.\tTRID=x;MOTIFS=CAG\tGT\t0/1\n",
+    )
+    .unwrap();
+    let output_path = path_in_temporary_directory("partial_output.tsv");
+    let output = run_strict_lps(&["--output", output_path.to_str().unwrap(), vcf_path.to_str().unwrap()]);
+    fs::remove_file(&vcf_path).unwrap();
+    assert!(!output.status.success());
+    assert!(!output_path.exists(), "the partial output file was left behind");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_vcf_that_cannot_be_opened_leaves_an_existing_output_file_untouched() {
+    use std::os::unix::fs::PermissionsExt;
+    let output_path = path_in_temporary_directory("existing_output.tsv");
+    fs::write(&output_path, "earlier results\n").unwrap();
+    // The file exists, so it is treated as a VCF, but without read permission it can't be opened
+    let unreadable_vcf_path = path_in_temporary_directory("unreadable.vcf");
+    fs::copy(path_to_test_data_file("small_trgt.vcf"), &unreadable_vcf_path).unwrap();
+    fs::set_permissions(&unreadable_vcf_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = run_strict_lps(&["--output", output_path.to_str().unwrap(), unreadable_vcf_path.to_str().unwrap()]);
+    let text = fs::read_to_string(&output_path).unwrap();
+    fs::remove_file(&output_path).unwrap();
+    fs::remove_file(&unreadable_vcf_path).unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("could not open"));
+    assert_eq!(text, "earlier results\n");
+}
+
+#[test]
+fn an_output_path_that_names_the_input_vcf_is_an_error_and_leaves_the_input_intact() {
+    let vcf_path = path_in_temporary_directory("input_and_output.vcf");
+    fs::copy(path_to_test_data_file("small_trgt.vcf"), &vcf_path).unwrap();
+    // The output path names the same file through a different spelling of its path
+    let output_path = vcf_path.parent().unwrap().join(".").join(vcf_path.file_name().unwrap());
+    let output = run_strict_lps(&["--output", output_path.to_str().unwrap(), vcf_path.to_str().unwrap()]);
+    let vcf_text_after_the_run = fs::read_to_string(&vcf_path).unwrap();
+    fs::remove_file(&vcf_path).unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("is the input VCF"));
+    assert_eq!(vcf_text_after_the_run, fs::read_to_string(path_to_test_data_file("small_trgt.vcf")).unwrap());
+}
+
+#[test]
+fn a_cloud_storage_url_without_a_file_path_is_an_error() {
+    for url in ["gs://bucket", "s3://bucket/"] {
+        let output = run_strict_lps(&[url]);
+        assert!(!output.status.success(), "{}", url);
+        let error_message = String::from_utf8_lossy(&output.stderr);
+        assert!(error_message.contains("<bucket>/<path of the file>"), "{}", error_message);
+    }
 }
 
 #[test]

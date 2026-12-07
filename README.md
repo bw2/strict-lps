@@ -5,13 +5,13 @@ sample. It computes the LPS as the largest number of consecutive exact copies of
 [trgt-lps](https://github.com/PacificBiosciences/trgt-lps) 0.11.0, but unlike trgt-lps it never joins runs across an
 interruption (see [below](#differences-from-trgt-lps-0110)).
 
-Besides computing the LPS of each annotated motif (the motifs listed in `INFO/MOTIFS`), it also looks for and reports the LPS counts of novel motifs that span at least 3+ repeats and at least 9bp of sections of the allele sequence not covered by repeats of the annotated motifs. This additional motif discovery can be disabled by specifying `--only-cataloged-motifs`.
+Besides computing the LPS of each annotated motif (the motifs listed in `INFO/MOTIFS`), it also looks for and reports the LPS counts of novel motifs that span at least 3+ repeats and at least 9bp of sections of the allele sequence not covered by repeats of the annotated motifs. This additional motif discovery can be disabled by specifying `--only-known-motifs`.
 
 For easier testing, it also allows a DNA sequence to be provided as input on the command-line instead of the VCF path.
 
 ## Installation
 
-With [Rust](https://www.rust-lang.org/tools/install) installed:
+With [Rust](https://www.rust-lang.org/tools/install) 1.87 or later installed:
 
 ```
 cargo install --git https://github.com/bw2/strict-lps
@@ -20,21 +20,34 @@ cargo install --git https://github.com/bw2/strict-lps
 ## Usage
 
 ```
-strict-lps [--threads N] [--only-cataloged-motifs] <TRGT_VCF> > lps.tsv
+strict-lps [--threads N] [--only-known-motifs] [--output lps.tsv.gz] <TRGT_VCF>
 strict-lps <SEQUENCE>
 ```
 
-- `<TRGT_VCF>`: a VCF from TRGT 1.0 or later (see [Alleles](#alleles)), uncompressed, gzipped or bgzipped. Pipes
-  such as `<(bcftools view ...)` work too.
-- `<SEQUENCE>`: an argument that isn't an existing file is read as a sequence of A, C, G and T (lowercase or
+- `<TRGT_VCF>`: a VCF from TRGT 1.0 or later (see [Alleles](#alleles)), uncompressed, gzipped or bgzipped: a local
+  path, a pipe such as `<(bcftools view ...)`, or a `gs://` or `s3://` URL (see [Cloud storage](#cloud-storage)).
+- `<SEQUENCE>`: an argument that isn't an existing file or a URL is read as a sequence of A, C, G and T (lowercase or
   uppercase). Anything else is an error.
 - `--threads N`: number of threads (default 1). The output doesn't depend on it.
-- `--only-cataloged-motifs`: report only the catalog motifs, like trgt-lps, and skip the search for other repeat
+- `--only-known-motifs`: report only the catalog motifs, like trgt-lps, and skip the search for other repeat
   units, which is faster. Not allowed with a sequence.
+- `--output FILE`: write the output to this file instead of stdout, gzip-compressed if the name ends in `.gz`. A run
+  that fails partway deletes the partial file.
+
+### Cloud storage
+
+A `gs://` or `s3://` VCF is streamed, not downloaded first, with credentials found as follows:
+
+- `gs://`: the key file named by `GOOGLE_SERVICE_ACCOUNT`, else the file named by `GOOGLE_APPLICATION_CREDENTIALS` or
+  written by `gcloud auth application-default login`, else the service account of a Google Cloud machine.
+- `s3://`: `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (plus `AWS_SESSION_TOKEN` if needed), else the role of an
+  AWS machine or container. Profiles in `~/.aws` aren't read; `eval "$(aws configure export-credentials --format
+  env)"` exports a profile's keys. The bucket's region is looked up automatically.
+- Public buckets can be read without credentials by setting `GOOGLE_SKIP_SIGNATURE=true` or `AWS_SKIP_SIGNATURE=true`.
 
 ## Output
 
-A tab-separated table on stdout with the columns `trid` (from `INFO/TRID`), `motif`, and one column per sample. Each
+A tab-separated table, on stdout or in the `--output` file, with the columns `trid` (from `INFO/TRID`), `motif`, and one column per sample. Each
 record gets one row per catalog motif, in `INFO/MOTIFS` order, then one row per discovered repeat unit, sorted by
 length and then alphabetically. A record in which no sample has a called allele gets no rows.
 
@@ -81,7 +94,7 @@ positions 4, 9 and 14 form a run of 3.
 
 ### Discovered repeat units
 
-This step is skipped with `--only-cataloged-motifs`. In each allele:
+This step is skipped with `--only-known-motifs`. In each allele:
 
 1. Every base covered by a copy of any catalog motif is marked, single copies included.
 2. A greedy search then takes the qualifying run that covers the most bases (ties go to the shorter unit, then to the
@@ -111,7 +124,7 @@ GCA further left.
 ## Performance
 
 On chromosome 22 of the HPRC256 calls (100,032 records, 256 samples, 323 MB bgzipped), `--threads 4` took 12 to 17
-seconds and at most 0.4 GB of memory on an Apple laptop, and 6 seconds with `--only-cataloged-motifs`. Records are
+seconds and at most 0.4 GB of memory on an Apple laptop, and 6 seconds with `--only-known-motifs`. Records are
 processed in batches, so memory use doesn't grow with the size of the VCF.
 
 ## Differences from trgt-lps 0.11.0
@@ -126,7 +139,7 @@ count on the HPRC256 alleles, showed that it:
 - **Is sometimes one copy short** when a copy is followed by an extra base: `CCCTT x10, CCCTTC, CCCTT x10` gets 10,
   though it has 11 consecutive copies.
 - **Includes the padding base**, which can add a copy.
-- **Reports only the catalog motifs**, like `strict-lps --only-cataloged-motifs`.
+- **Reports only the catalog motifs**, like `strict-lps --only-known-motifs`.
 - **Differs in two edge cases**, neither of which occurs in the HPRC256 calls: it writes 0 for a sample column without
   a GT field (`strict-lps` writes `.`), and it leaves out a record whose only called alleles follow a missing one, as
   in `./0` (`strict-lps` reports it).
