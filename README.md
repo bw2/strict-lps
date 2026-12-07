@@ -1,6 +1,6 @@
 # strict-lps
 
-`strict-lps` reads a [TRGT](https://github.com/PacificBiosciences/trgt) VCF and ouptuts the **strict longest pure segment (LPS)** of each motif within each allele in each
+`strict-lps` reads a [TRGT](https://github.com/PacificBiosciences/trgt) VCF and outputs the **strict longest pure segment (LPS)** of each motif within each allele in each
 sample. It computes the LPS as the largest number of consecutive exact copies of the motif, starting anywhere in the allele. Its output has the same format as
 [trgt-lps](https://github.com/PacificBiosciences/trgt-lps) 0.11.0, but unlike trgt-lps it never joins runs across an
 interruption (see [below](#differences-from-trgt-lps-0110)).

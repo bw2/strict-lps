@@ -30,7 +30,7 @@ struct CommandLineArguments {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
     threads: u32,
 
-    /// Only look for motifs listed within the VCF's INFO and MOTIFS fields. Don't search for runs of other novel
+    /// Only look for motifs listed in the MOTIFS field of the VCF's INFO column. Don't search for runs of other novel
     /// motifs within the allele sequences.
     #[arg(long)]
     only_known_motifs: bool,
