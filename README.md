@@ -2,7 +2,7 @@
 
 `strict-lps` reads a [TRGT](https://github.com/PacificBiosciences/trgt) VCF and outputs the **strict longest pure segment (LPS)** for each motif within each allele in each
 sample. It defines the LPS as the largest number of consecutive exact copies of the motif, starting anywhere in the allele. Its output has the same format as
-[trgt-lps](https://github.com/PacificBiosciences/trgt-lps) 0.11.0, but unlike trgt-lps it never joins runs across an interruption (see [below](#differences-from-trgt-lps-0110)).
+[trgt-lps](https://github.com/PacificBiosciences/trgt-lps) 0.11.0, but unlike TRGT-LPS it never joins runs across an interruption (see [below](#differences-from-trgt-lps-0110)).
 
 Besides computing the LPS of each motif listed in the `INFO/MOTIFS` field of the input VCF, it also reports the LPS counts of novel motifs that span at least 3+ repeats and at least 9bp of the allele sequence not covered by the listed motifs. This additional motif discovery can be disabled by specifying `--only-known-motifs`.
 
@@ -28,7 +28,7 @@ strict-lps <SEQUENCE>
 - `<SEQUENCE>`: an argument that isn't an existing file or a URL is read as a sequence of A, C, G and T (lowercase or
   uppercase). Anything else is an error.
 - `--threads N`: number of threads (default 1). 
-- `--only-known-motifs`: only report the LPS of motifs listed in the `INFO/MOTIFS` fields of the input VCF, like trgt-lps, and skip the search for other novel motifs.
+- `--only-known-motifs`: only report the LPS of motifs listed in the `INFO/MOTIFS` fields of the input VCF, like TRGT-LPS, and skip the search for other novel motifs.
 - `--output FILE`: write the output to this file instead of to stdout. If the filename ends in .gz, the output will be gzip-compressed.
 
 ### Cloud storage
@@ -107,7 +107,7 @@ Records are processed in batches, so memory use doesn't grow with the size of th
 Although the source code of [trgt-lps](https://github.com/PacificBiosciences/trgt-lps) isn't public, running it on edited VCF records showed that it:
 
 - **Joins runs across interruptions**, and at long motifs across single substitutions. For example, `CCCTT x25, CCTT, CCCTT x25`
-  gets 50 from trgt-lps and 25 from `strict-lps`. At 
+  is counted as 50xCCCTT by TRGT-LPS and 25xCCCTT by `strict-lps`.  
 - **Includes the VCF allele's padding base**, which can add an extra copy.
 - **Reports only the catalog motifs**, like `strict-lps --only-known-motifs`.
 
