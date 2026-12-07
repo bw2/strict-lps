@@ -2,9 +2,9 @@
 
 `strict-lps` reads a [TRGT](https://github.com/PacificBiosciences/trgt) VCF and outputs the **strict longest pure segment (LPS)** for each motif within each allele in each
 sample. It defines the LPS as the largest number of consecutive exact copies of the motif, starting anywhere in the allele. Its output has the same format as
-[trgt-lps](https://github.com/PacificBiosciences/trgt-lps) 0.11.0, but unlike TRGT-LPS it never joins runs across an interruption (see [below](#differences-from-trgt-lps-0110)).
+[TRGT-LPS](https://github.com/PacificBiosciences/trgt-lps) 0.11.0, but unlike TRGT-LPS it never joins runs across an interruption (see [below](#differences-from-trgt-lps-v0110)).
 
-Besides computing the LPS of each motif listed in the `INFO/MOTIFS` field of the input VCF, it also reports the LPS counts of novel motifs that span at least 3+ repeats and at least 9bp of the allele sequence not covered by the listed motifs. This additional motif discovery can be disabled by specifying `--only-known-motifs`.
+Besides computing the LPS of each motif listed in the `INFO/MOTIFS` field of the input VCF, it also reports the LPS counts of novel motifs that span at least 3 repeats and at least 9bp of the allele sequence not covered by the listed motifs. This additional motif discovery can be disabled by specifying `--only-known-motifs`.
 
 For easier testing, `strict-lps` also allows a literal DNA sequence to be specified on the command-line instead of the VCF path.
 
@@ -23,12 +23,12 @@ strict-lps [--threads N] [--only-known-motifs] [--output lps.tsv.gz] <TRGT_VCF>
 strict-lps <SEQUENCE>
 ```
 
-- `<TRGT_VCF>`: a VCF from TRGT 1.0 or later (see [Alleles](#alleles)), uncompressed, gzipped or bgzipped: a local
+- `<TRGT_VCF>`: a VCF from TRGT 1.0 or later, uncompressed, gzipped or bgzipped: a local
   path, a pipe such as `<(bcftools view ...)`, or a `gs://` or `s3://` URL (see [Cloud storage](#cloud-storage)).
 - `<SEQUENCE>`: an argument that isn't an existing file or a URL is read as a sequence of A, C, G and T (lowercase or
   uppercase). Anything else is an error.
 - `--threads N`: number of threads (default 1). 
-- `--only-known-motifs`: only report the LPS of motifs listed in the `INFO/MOTIFS` fields of the input VCF, like TRGT-LPS, and skip the search for other novel motifs.
+- `--only-known-motifs`: only report the LPS of motifs listed in the `INFO/MOTIFS` field of the input VCF, like TRGT-LPS, and skip the search for other novel motifs.
 - `--output FILE`: write the output to this file instead of to stdout. If the filename ends in .gz, the output will be gzip-compressed.
 
 ### Cloud storage
@@ -49,7 +49,7 @@ record gets one row per motif, first for motifs listed in `INFO/MOTIFS`, followe
 length and then alphabetically. A record in which no sample has a called allele yields no output rows.
 
 A sample's value lists the values of its alleles in GT order, separated by commas, with `.` for a missing allele. Some examples:
-`13,16` is a diploid genotype, `5` is a haploid genotype, `3,.` for `1/.` and `.,.` for `./.`.
+`13,16` for a diploid genotype, `5` for a haploid one, `3,.` for `1/.` and `.,.` for `./.`.
 
 This more detailed example shows the rows produced by one input record from [`tests/data/small_trgt.vcf`](tests/data/small_trgt.vcf):
 
@@ -88,7 +88,7 @@ positions 4, 9 and 14 form a run of 3.
 
 ### Discovery of additional novel motifs
 
-1. All bases covered by a repeat of a catalog motif are marked, including single occurances of these motifs.
+1. All bases covered by a repeat of a catalog motif are marked, including single occurrences of these motifs.
 2. A greedy search then looks for a run that covers the most bases (ties go to the shorter motif, then to the
    leftmost run), marks it, and repeats until no additional run qualifies. A run qualifies if it lies entirely in unmarked bases,
    has at least 3 consecutive exact copies of the motif, spans at least 9 bases, and its motif isn't itself a repeat
@@ -104,7 +104,7 @@ Records are processed in batches, so memory use doesn't grow with the size of th
 
 ## Differences from TRGT-LPS v0.11.0
 
-Although the source code of [trgt-lps](https://github.com/PacificBiosciences/trgt-lps) isn't public, running it on edited VCF records showed that it:
+Although the source code of [TRGT-LPS](https://github.com/PacificBiosciences/trgt-lps) isn't public, running it on edited VCF records showed that it:
 
 - **Joins runs across interruptions**, and at long motifs across single substitutions. For example, `CCCTT x25, CCTT, CCCTT x25`
   is counted as 50xCCCTT by TRGT-LPS and 25xCCCTT by `strict-lps`.  
@@ -117,7 +117,7 @@ The code in
 [`calculateLPS.py`](https://github.com/ZuchnerLab/AoU_TRs_PLVI_Manuscript/blob/main/scripts/calculateLPS.py)
 (`_find_top_lps_for_allele`):
 
-- **Reports the LPS of only one motif per input row - the one with the largest LPS**: it reports the LPS counts of the motif with the largest LPS, which is not necessarily the catalog motif. In contrast, `strict-lps` reports the LPS for every catalog motif as well as novel discovered motifs.
+- **Reports only one motif per allele, usually the one with the longest run, as a length in bases**: the first motif whose run covers more than half the allele is reported at once, and the reported motif is not necessarily a catalog motif. In contrast, `strict-lps` reports the LPS for every catalog motif as well as novel discovered motifs.
 - **Finds runs with leftmost, non-overlapping regular expression matches**: this can miss a copy of a motif that
   overlaps itself: in `ATATATATAATATAATATA` it finds 2 consecutive ATATA copies instead of 3.
 
