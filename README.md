@@ -7,7 +7,7 @@ Latest docker images:
 
 ```
 strict-lps only:
-   weisburd/strict-lps@sha256:59acaaffc101e43f30fe76ed0fce135c9a4b013b6e611ad6dde004bd5c8c5267
+   weisburd/strict-lps@sha256:e066d368e9e00ad8003c41c3ac344c81c0eb42fb18c98397ac009f553dddd531
 strict-lps + TRGT + str-analysis scripts:
    weisburd/str-analysis-with-trgt@sha256:157643a62791355d171f41cac180bd32241a86c81de30e3faece9c1ed64c253e
 ```
