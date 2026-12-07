@@ -11,8 +11,10 @@ license = "MIT"
 [dependencies]
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 futures = "0.3"
+itoa = "1"
+memchr = "2"
 object_store = { version = "0.14", default-features = false, features = ["aws", "gcp"] }
 rayon = "1"
 tokio = { version = "1", features = ["rt"] }
@@ -21,3 +23,4 @@ tokio = { version = "1", features = ["rt"] }
 # Leaves out debug symbols to make the binary smaller. Panic messages keep their text and location, but backtraces
 # show no function names.
 strip = true
+lto = "thin"

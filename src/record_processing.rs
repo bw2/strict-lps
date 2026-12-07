@@ -1,15 +1,60 @@
 //! Computing the output rows of one VCF record: a row per catalog motif, then a row per discovered repeat unit.
 
-use std::collections::BTreeSet;
-use std::fmt::Write;
+use std::collections::HashSet;
 
 use crate::longest_pure_segment::{
-    compute_longest_pure_segment_repeat_counts_in_unmarked_stretches, compute_longest_run_of_consecutive_copies,
-    find_all_occurrence_start_positions, find_unmarked_stretches, mark_bases_covered_by_copies,
+    compute_longest_pure_segment_repeat_counts_in_unmarked_stretches_into, find_unmarked_stretches_into,
+    PreparedMotifSearcher, StreamingPhaseScratch,
 };
 use crate::multiple_pattern_search::MultiplePatternSearcher;
-use crate::repeat_unit_discovery::discover_repeat_runs_greedily;
-use crate::vcf_reading::{SampleGenotype, TrgtVcfRecord};
+use crate::repeat_unit_discovery::{
+    discover_repeat_units_in_single_stretch, RepeatDiscoveryScratch, MINIMUM_NUMBER_OF_BASES_FOR_DISCOVERY,
+};
+use crate::vcf_reading::{
+    parse_trgt_vcf_record_borrowed, CompactSampleGenotypes, SampleGenotype, TrgtVcfRecord, VcfRecordParseScratch,
+    MISSING_ALLELE_INDEX,
+};
+
+/// When a record has at most this many discovered units, running individual SIMD/streaming searchers is faster than
+/// building and walking an Aho-Corasick DFA.
+const MAXIMUM_DISCOVERED_UNITS_FOR_SINGLE_PATTERN_SEARCH: usize = 3;
+
+/// Pre-formatted ASCII representation of a `u32` repeat count (`0..=4294967295` fits in 10 bytes).
+#[derive(Clone, Copy, Default)]
+struct FormattedCount {
+    bytes: [u8; 10],
+    len: u8,
+}
+
+/// Either borrows an already-uppercase allele slice directly from the VCF line, or points to its uppercased copy in
+/// `RecordProcessingScratch::uppercased_alleles_buffer`.
+#[derive(Clone, Copy)]
+enum AlleleSliceRef<'a> {
+    Borrowed(&'a [u8]),
+    UppercasedRange(usize, usize),
+}
+
+/// Reusable per-thread scratch space for parsing and processing VCF records with minimal heap allocation.
+#[derive(Default)]
+pub struct RecordProcessingScratch {
+    parse_scratch: VcfRecordParseScratch,
+    uppercased_alleles_buffer: Vec<u8>,
+    uppercased_catalog_motifs_buffer: Vec<u8>,
+    uppercased_catalog_motif_ranges: Vec<(usize, usize)>,
+    is_marked_by_catalog_motif_copy: Vec<bool>,
+    temp_unmarked_stretches: Vec<(usize, usize)>,
+    /// Flat list of unmarked stretches for every carried allele, indexed by `unmarked_stretch_ranges_by_allele`.
+    all_unmarked_stretches: Vec<(usize, usize)>,
+    unmarked_stretch_ranges_by_allele: Vec<(usize, usize)>,
+    /// Flat matrix: `catalog_repeat_counts[motif_index * number_of_alleles + allele_index]`.
+    catalog_repeat_counts: Vec<u32>,
+    /// Flat matrix: `discovered_repeat_counts[unit_index * number_of_alleles + allele_index]`.
+    discovered_repeat_counts: Vec<u32>,
+    temp_unit_counts: Vec<u32>,
+    formatted_counts: Vec<FormattedCount>,
+    phase_scratch: StreamingPhaseScratch,
+    discovery_scratch: RepeatDiscoveryScratch,
+}
 
 /// Returns the output header line: `trid`, `motif`, then the sample names, ending with a newline.
 ///
@@ -19,7 +64,8 @@ use crate::vcf_reading::{SampleGenotype, TrgtVcfRecord};
 /// Returns:
 ///     the header line
 pub fn format_header_line(sample_names: &[String]) -> String {
-    let mut header_line = String::from("trid\tmotif");
+    let mut header_line = String::with_capacity(11 + sample_names.iter().map(|s| s.len() + 1).sum::<usize>());
+    header_line.push_str("trid\tmotif");
     for sample_name in sample_names {
         header_line.push('\t');
         header_line.push_str(sample_name);
@@ -40,42 +86,399 @@ pub fn append_sample_value(
     sample_genotype: &SampleGenotype,
     repeat_count_by_allele_index: &[u32],
 ) {
+    let mut integer_buffer = itoa::Buffer::new();
     for (position_in_genotype, allele_index) in sample_genotype.iter().enumerate() {
         if position_in_genotype > 0 {
             output.push(',');
         }
         match allele_index {
-            Some(allele_index) => write!(output, "{}", repeat_count_by_allele_index[*allele_index]).unwrap(),
+            Some(allele_index) => output.push_str(integer_buffer.format(repeat_count_by_allele_index[*allele_index])),
             None => output.push('.'),
         }
     }
 }
 
-/// Appends one output row: the TRID, the motif, then one value per sample, ending with a newline.
-fn append_output_row(
-    output: &mut String,
-    tandem_repeat_id: &str,
-    motif: &str,
-    sample_genotypes: &[SampleGenotype],
+/// Appends one output row using compact genotypes and `itoa` / pre-formatted per-allele counts.
+fn append_output_row_compact(
+    output: &mut Vec<u8>,
+    tandem_repeat_id: &[u8],
+    motif: &[u8],
+    genotypes: &CompactSampleGenotypes,
     repeat_count_by_allele_index: &[u32],
+    formatted_counts: &mut Vec<FormattedCount>,
 ) {
-    output.push_str(tandem_repeat_id);
-    output.push('\t');
-    output.push_str(motif);
-    for sample_genotype in sample_genotypes {
-        output.push('\t');
-        append_sample_value(output, sample_genotype, repeat_count_by_allele_index);
+    let number_of_samples = genotypes.number_of_samples();
+    let number_of_alleles = repeat_count_by_allele_index.len();
+
+    // When there are more than a handful of samples, pre-format each allele's count once and copy its bytes per sample
+    if number_of_samples > 4 && number_of_alleles > 0 {
+        formatted_counts.clear();
+        formatted_counts.reserve(number_of_alleles);
+        let mut integer_buffer = itoa::Buffer::new();
+        let mut max_digits = 1usize;
+        for &count in repeat_count_by_allele_index {
+            let formatted = integer_buffer.format(count).as_bytes();
+            let mut entry = FormattedCount::default();
+            entry.bytes[..formatted.len()].copy_from_slice(formatted);
+            entry.len = formatted.len() as u8;
+            if formatted.len() > max_digits {
+                max_digits = formatted.len();
+            }
+            formatted_counts.push(entry);
+        }
+        let estimated_row_bytes = tandem_repeat_id.len()
+            + 1
+            + motif.len()
+            + number_of_samples
+            + genotypes.allele_indices.len() * (max_digits + 1)
+            + 1;
+        output.reserve(estimated_row_bytes);
+        output.extend_from_slice(tandem_repeat_id);
+        output.push(b'\t');
+        output.extend_from_slice(motif);
+
+        if genotypes.all_diploid {
+            for pair in genotypes.allele_indices.chunks_exact(2) {
+                output.push(b'\t');
+                let a0 = pair[0];
+                if a0 == MISSING_ALLELE_INDEX {
+                    output.push(b'.');
+                } else {
+                    let fc = &formatted_counts[a0 as usize];
+                    output.extend_from_slice(&fc.bytes[..fc.len as usize]);
+                }
+                output.push(b',');
+                let a1 = pair[1];
+                if a1 == MISSING_ALLELE_INDEX {
+                    output.push(b'.');
+                } else {
+                    let fc = &formatted_counts[a1 as usize];
+                    output.extend_from_slice(&fc.bytes[..fc.len as usize]);
+                }
+            }
+        } else {
+            let mut offset = 0usize;
+            for &ploidy in &genotypes.ploidies {
+                output.push(b'\t');
+                let ploidy = ploidy as usize;
+                for position in 0..ploidy {
+                    if position > 0 {
+                        output.push(b',');
+                    }
+                    let allele_index = genotypes.allele_indices[offset + position];
+                    if allele_index == MISSING_ALLELE_INDEX {
+                        output.push(b'.');
+                    } else {
+                        let fc = &formatted_counts[allele_index as usize];
+                        output.extend_from_slice(&fc.bytes[..fc.len as usize]);
+                    }
+                }
+                offset += ploidy;
+            }
+        }
+        output.push(b'\n');
+        return;
     }
-    output.push('\n');
+
+    // Small sample count (e.g. single-sample VCF): format inline with itoa
+    let mut integer_buffer = itoa::Buffer::new();
+    output
+        .reserve(tandem_repeat_id.len() + 1 + motif.len() + genotypes.allele_indices.len() * 6 + number_of_samples + 1);
+    output.extend_from_slice(tandem_repeat_id);
+    output.push(b'\t');
+    output.extend_from_slice(motif);
+    let mut offset = 0usize;
+    for &ploidy in &genotypes.ploidies {
+        output.push(b'\t');
+        let ploidy = ploidy as usize;
+        for position in 0..ploidy {
+            if position > 0 {
+                output.push(b',');
+            }
+            let allele_index = genotypes.allele_indices[offset + position];
+            if allele_index == MISSING_ALLELE_INDEX {
+                output.push(b'.');
+            } else {
+                output.extend_from_slice(
+                    integer_buffer.format(repeat_count_by_allele_index[allele_index as usize]).as_bytes(),
+                );
+            }
+        }
+        offset += ploidy;
+    }
+    output.push(b'\n');
 }
 
-/// Returns, for each allele of the record, whether any sample's genotype includes it.
-fn find_alleles_carried_by_any_sample(record: &TrgtVcfRecord) -> Vec<bool> {
-    let mut is_allele_carried = vec![false; record.allele_sequences.len()];
-    for allele_index in record.sample_genotypes.iter().flatten().flatten() {
-        is_allele_carried[*allele_index] = true;
+/// Core computation over already-parsed compact genotypes and allele references, appending output rows directly to
+/// `output`.
+#[allow(clippy::too_many_arguments)]
+fn compute_output_rows_core<'a>(
+    tandem_repeat_id: &'a str,
+    catalog_motifs: &[&'a str],
+    allele_refs: &[AlleleSliceRef<'a>],
+    is_allele_carried: &[bool],
+    genotypes: &CompactSampleGenotypes,
+    only_known_motifs: bool,
+    scratch: &mut RecordProcessingScratch,
+    output: &mut Vec<u8>,
+) {
+    let number_of_alleles = allele_refs.len();
+    let number_of_catalog_motifs = catalog_motifs.len();
+
+    // Build uppercase catalog motif bytes in a single contiguous buffer
+    scratch.uppercased_catalog_motifs_buffer.clear();
+    scratch.uppercased_catalog_motif_ranges.clear();
+    for &motif in catalog_motifs {
+        let start = scratch.uppercased_catalog_motifs_buffer.len();
+        for &byte in motif.as_bytes() {
+            scratch.uppercased_catalog_motifs_buffer.push(byte.to_ascii_uppercase());
+        }
+        scratch.uppercased_catalog_motif_ranges.push((start, scratch.uppercased_catalog_motifs_buffer.len()));
     }
-    is_allele_carried
+    let catalog_searchers: Vec<PreparedMotifSearcher<'_>> = scratch
+        .uppercased_catalog_motif_ranges
+        .iter()
+        .map(|&(start, end)| PreparedMotifSearcher::new(&scratch.uppercased_catalog_motifs_buffer[start..end]))
+        .collect();
+
+    scratch.catalog_repeat_counts.clear();
+    scratch.catalog_repeat_counts.resize(number_of_catalog_motifs * number_of_alleles, 0);
+    scratch.all_unmarked_stretches.clear();
+    scratch.unmarked_stretch_ranges_by_allele.clear();
+    if !only_known_motifs {
+        scratch.unmarked_stretch_ranges_by_allele.resize(number_of_alleles, (0, 0));
+    }
+
+    let uppercased_alleles_buffer = &scratch.uppercased_alleles_buffer;
+    let resolve_allele = |allele_index: usize| -> &[u8] {
+        match allele_refs[allele_index] {
+            AlleleSliceRef::Borrowed(slice) => slice,
+            AlleleSliceRef::UppercasedRange(start, end) => &uppercased_alleles_buffer[start..end],
+        }
+    };
+
+    let mut discovered_units: HashSet<&[u8]> = HashSet::new();
+    let mut searched_unmarked_stretches: HashSet<&[u8]> = HashSet::new();
+
+    for (allele_index, &carried) in is_allele_carried.iter().enumerate() {
+        if !carried {
+            continue;
+        }
+        let allele_sequence = resolve_allele(allele_index);
+        if allele_sequence.is_empty() {
+            continue;
+        }
+
+        // Fast path: if the entire allele is an exact pure repeat of catalog motif 0 (the common case in TRGT VCFs),
+        // we know motif 0's strict LPS immediately and every base is covered, skipping marking and repeat discovery.
+        let mut all_bases_marked = false;
+        let mut first_motif_done = false;
+        if number_of_catalog_motifs > 0 {
+            if let Some(full_count) = catalog_searchers[0].exact_full_repeat_copy_count(allele_sequence) {
+                scratch.catalog_repeat_counts[allele_index] = full_count;
+                all_bases_marked = true;
+                first_motif_done = true;
+            }
+        }
+
+        if !only_known_motifs && !all_bases_marked {
+            scratch.is_marked_by_catalog_motif_copy.clear();
+            scratch.is_marked_by_catalog_motif_copy.resize(allele_sequence.len(), false);
+        }
+
+        let start_motif_index = usize::from(first_motif_done);
+        for (offset, searcher) in catalog_searchers[start_motif_index..].iter().enumerate() {
+            let motif_index = start_motif_index + offset;
+            if let Some(full_count) = searcher.exact_full_repeat_copy_count(allele_sequence) {
+                scratch.catalog_repeat_counts[motif_index * number_of_alleles + allele_index] = full_count;
+                all_bases_marked = true;
+                continue;
+            }
+            let mark_slice = if !only_known_motifs && !all_bases_marked {
+                Some(scratch.is_marked_by_catalog_motif_copy.as_mut_slice())
+            } else {
+                None
+            };
+            let repeat_count =
+                searcher.compute_lps_and_optionally_mark(allele_sequence, mark_slice, &mut scratch.phase_scratch);
+            scratch.catalog_repeat_counts[motif_index * number_of_alleles + allele_index] = repeat_count;
+            if repeat_count as usize * searcher.motif_len() == allele_sequence.len() {
+                all_bases_marked = true;
+            }
+        }
+
+        if only_known_motifs || all_bases_marked {
+            continue;
+        }
+
+        find_unmarked_stretches_into(&scratch.is_marked_by_catalog_motif_copy, &mut scratch.temp_unmarked_stretches);
+        let stretches_start = scratch.all_unmarked_stretches.len();
+        scratch.all_unmarked_stretches.extend_from_slice(&scratch.temp_unmarked_stretches);
+        let stretches_end = scratch.all_unmarked_stretches.len();
+        scratch.unmarked_stretch_ranges_by_allele[allele_index] = (stretches_start, stretches_end);
+
+        for &(stretch_start, stretch_end) in &scratch.temp_unmarked_stretches {
+            if stretch_end - stretch_start < MINIMUM_NUMBER_OF_BASES_FOR_DISCOVERY {
+                continue;
+            }
+            let stretch_slice = &allele_sequence[stretch_start..stretch_end];
+            // Identical unmarked stretches across alleles in the same record yield the exact same set of units
+            if searched_unmarked_stretches.insert(stretch_slice) {
+                discover_repeat_units_in_single_stretch(stretch_slice, &mut scratch.discovery_scratch, |unit| {
+                    discovered_units.insert(unit);
+                });
+            }
+        }
+    }
+
+    // Write catalog motif rows
+    let tandem_repeat_id_bytes = tandem_repeat_id.as_bytes();
+    for (motif_index, &motif) in catalog_motifs.iter().enumerate() {
+        let row_start = motif_index * number_of_alleles;
+        append_output_row_compact(
+            output,
+            tandem_repeat_id_bytes,
+            motif.as_bytes(),
+            genotypes,
+            &scratch.catalog_repeat_counts[row_start..row_start + number_of_alleles],
+            &mut scratch.formatted_counts,
+        );
+    }
+    if only_known_motifs || discovered_units.is_empty() {
+        return;
+    }
+
+    // Since every copy of a catalog motif is marked before the search, the search can't currently find a unit equal
+    // to one; this filter keeps that rule explicit.
+    let mut discovered_units_to_report: Vec<&[u8]> = discovered_units
+        .into_iter()
+        .filter(|&unit| {
+            !scratch
+                .uppercased_catalog_motif_ranges
+                .iter()
+                .any(|&(start, end)| &scratch.uppercased_catalog_motifs_buffer[start..end] == unit)
+        })
+        .collect();
+    if discovered_units_to_report.is_empty() {
+        return;
+    }
+    discovered_units_to_report
+        .sort_unstable_by(|unit1, unit2| unit1.len().cmp(&unit2.len()).then_with(|| unit1.cmp(unit2)));
+
+    let number_of_discovered_units = discovered_units_to_report.len();
+    scratch.discovered_repeat_counts.clear();
+    scratch.discovered_repeat_counts.resize(number_of_discovered_units * number_of_alleles, 0);
+
+    if number_of_discovered_units <= MAXIMUM_DISCOVERED_UNITS_FOR_SINGLE_PATTERN_SEARCH {
+        // Skip building an Aho-Corasick DFA when only 1-3 units were discovered
+        let unit_searchers: Vec<PreparedMotifSearcher<'_>> =
+            discovered_units_to_report.iter().map(|&unit| PreparedMotifSearcher::new(unit)).collect();
+        for (allele_index, &carried) in is_allele_carried.iter().enumerate() {
+            if !carried {
+                continue;
+            }
+            let (stretches_start, stretches_end) = scratch.unmarked_stretch_ranges_by_allele[allele_index];
+            if stretches_start == stretches_end {
+                continue;
+            }
+            let allele_sequence = resolve_allele(allele_index);
+            let unmarked_stretches = &scratch.all_unmarked_stretches[stretches_start..stretches_end];
+            for (unit_index, searcher) in unit_searchers.iter().enumerate() {
+                scratch.discovered_repeat_counts[unit_index * number_of_alleles + allele_index] = searcher
+                    .compute_lps_in_unmarked_stretches(allele_sequence, unmarked_stretches, &mut scratch.phase_scratch);
+            }
+        }
+    } else {
+        let unit_searcher = MultiplePatternSearcher::from_slices(&discovered_units_to_report);
+        scratch.temp_unit_counts.resize(number_of_discovered_units, 0);
+        for (allele_index, &carried) in is_allele_carried.iter().enumerate() {
+            if !carried {
+                continue;
+            }
+            let (stretches_start, stretches_end) = scratch.unmarked_stretch_ranges_by_allele[allele_index];
+            if stretches_start == stretches_end {
+                continue;
+            }
+            let allele_sequence = resolve_allele(allele_index);
+            let unmarked_stretches = &scratch.all_unmarked_stretches[stretches_start..stretches_end];
+            compute_longest_pure_segment_repeat_counts_in_unmarked_stretches_into(
+                allele_sequence,
+                &unit_searcher,
+                unmarked_stretches,
+                &mut scratch.phase_scratch,
+                &mut scratch.temp_unit_counts,
+            );
+            for (unit_index, &repeat_count) in scratch.temp_unit_counts.iter().enumerate() {
+                scratch.discovered_repeat_counts[unit_index * number_of_alleles + allele_index] = repeat_count;
+            }
+        }
+    }
+
+    for (unit_index, &unit) in discovered_units_to_report.iter().enumerate() {
+        let row_start = unit_index * number_of_alleles;
+        append_output_row_compact(
+            output,
+            tandem_repeat_id_bytes,
+            unit,
+            genotypes,
+            &scratch.discovered_repeat_counts[row_start..row_start + number_of_alleles],
+            &mut scratch.formatted_counts,
+        );
+    }
+}
+
+/// Parses one VCF record line and appends its output rows directly into `output`, reusing `scratch` across records.
+pub fn parse_and_compute_output_rows_into(
+    line: &str,
+    number_of_samples: usize,
+    only_known_motifs: bool,
+    scratch: &mut RecordProcessingScratch,
+    output: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut raw_alleles = Vec::new();
+    let mut catalog_motifs = Vec::new();
+    let (tandem_repeat_id, any_allele_carried) = parse_trgt_vcf_record_borrowed(
+        line,
+        number_of_samples,
+        &mut raw_alleles,
+        &mut catalog_motifs,
+        &mut scratch.parse_scratch,
+    )?;
+    if !any_allele_carried {
+        return Ok(());
+    }
+
+    // Resolve carried allele slices: borrow directly when already uppercase, else uppercase into scratch buffer
+    scratch.uppercased_alleles_buffer.clear();
+    let mut allele_refs = Vec::with_capacity(raw_alleles.len());
+    for (allele_index, &raw_allele) in raw_alleles.iter().enumerate() {
+        if !scratch.parse_scratch.is_allele_carried[allele_index] || !raw_allele.iter().any(u8::is_ascii_lowercase) {
+            allele_refs.push(AlleleSliceRef::Borrowed(raw_allele));
+        } else {
+            let start = scratch.uppercased_alleles_buffer.len();
+            scratch.uppercased_alleles_buffer.reserve(raw_allele.len());
+            for &byte in raw_allele {
+                scratch.uppercased_alleles_buffer.push(byte.to_ascii_uppercase());
+            }
+            let end = scratch.uppercased_alleles_buffer.len();
+            allele_refs.push(AlleleSliceRef::UppercasedRange(start, end));
+        }
+    }
+
+    // Split scratch borrows cleanly by taking `parse_scratch` out momentarily (no heap allocation: just ptr moves)
+    let parse_scratch = std::mem::take(&mut scratch.parse_scratch);
+    compute_output_rows_core(
+        tandem_repeat_id,
+        &catalog_motifs,
+        &allele_refs,
+        &parse_scratch.is_allele_carried,
+        &parse_scratch.sample_genotypes,
+        only_known_motifs,
+        scratch,
+        output,
+    );
+    scratch.parse_scratch = parse_scratch;
+    Ok(())
 }
 
 /// Computes the output rows of one record.
@@ -98,100 +501,55 @@ fn find_alleles_carried_by_any_sample(record: &TrgtVcfRecord) -> Vec<bool> {
 /// Returns:
 ///     the rows, each ending with a newline, or an empty string if no sample has a called allele
 pub fn compute_output_rows_for_record(record: &TrgtVcfRecord, only_known_motifs: bool) -> String {
-    let is_allele_carried = find_alleles_carried_by_any_sample(record);
-    if !is_allele_carried.contains(&true) {
-        return String::new();
-    }
-    let uppercase_catalog_motifs: Vec<Vec<u8>> =
-        record.catalog_motifs.iter().map(|motif| motif.as_bytes().to_ascii_uppercase()).collect();
-    let number_of_alleles = record.allele_sequences.len();
-
-    // Alleles that no sample carries keep a value of 0, which is never printed
-    let mut repeat_count_by_catalog_motif_and_allele_index =
-        vec![vec![0u32; number_of_alleles]; record.catalog_motifs.len()];
-    let mut unmarked_stretches_by_allele_index = vec![Vec::new(); number_of_alleles];
-    let mut discovered_units = BTreeSet::new();
-    for (allele_index, allele_sequence) in record.allele_sequences.iter().enumerate() {
-        if !is_allele_carried[allele_index] {
-            continue;
+    let mut is_allele_carried = vec![false; record.allele_sequences.len()];
+    let mut genotypes = CompactSampleGenotypes {
+        allele_indices: Vec::with_capacity(record.sample_genotypes.len() * 2),
+        ploidies: Vec::with_capacity(record.sample_genotypes.len()),
+        all_diploid: true,
+    };
+    let mut any_allele_carried = false;
+    for sample_genotype in &record.sample_genotypes {
+        let ploidy = sample_genotype.len() as u32;
+        if ploidy != 2 {
+            genotypes.all_diploid = false;
         }
-        let mut is_marked_by_catalog_motif_copy =
-            vec![false; if only_known_motifs { 0 } else { allele_sequence.len() }];
-        for (motif_index, motif) in uppercase_catalog_motifs.iter().enumerate() {
-            let copy_start_positions = find_all_occurrence_start_positions(allele_sequence, motif);
-            repeat_count_by_catalog_motif_and_allele_index[motif_index][allele_index] =
-                compute_longest_run_of_consecutive_copies(&copy_start_positions, motif.len());
-            if !only_known_motifs {
-                mark_bases_covered_by_copies(&mut is_marked_by_catalog_motif_copy, &copy_start_positions, motif.len());
+        genotypes.ploidies.push(ploidy);
+        for &allele in sample_genotype {
+            match allele {
+                Some(allele_index) => {
+                    is_allele_carried[allele_index] = true;
+                    any_allele_carried = true;
+                    genotypes.allele_indices.push(allele_index as u32);
+                }
+                None => genotypes.allele_indices.push(MISSING_ALLELE_INDEX),
             }
         }
-        if only_known_motifs {
-            continue;
-        }
-        let unmarked_stretches = find_unmarked_stretches(&is_marked_by_catalog_motif_copy);
-        for discovered_run in discover_repeat_runs_greedily(allele_sequence, &unmarked_stretches) {
-            discovered_units.insert(
-                allele_sequence
-                    [discovered_run.start_position..discovered_run.start_position + discovered_run.unit_length]
-                    .to_vec(),
-            );
-        }
-        unmarked_stretches_by_allele_index[allele_index] = unmarked_stretches;
+    }
+    if !any_allele_carried {
+        return String::new();
     }
 
-    let mut output_rows = String::new();
-    for (motif, repeat_count_by_allele_index) in
-        record.catalog_motifs.iter().zip(&repeat_count_by_catalog_motif_and_allele_index)
-    {
-        append_output_row(
-            &mut output_rows,
-            &record.tandem_repeat_id,
-            motif,
-            &record.sample_genotypes,
-            repeat_count_by_allele_index,
-        );
+    let catalog_motifs: Vec<&str> = record.catalog_motifs.iter().map(String::as_str).collect();
+    let allele_refs: Vec<AlleleSliceRef<'_>> =
+        record.allele_sequences.iter().map(|seq| AlleleSliceRef::Borrowed(seq.as_slice())).collect();
+    let mut scratch = RecordProcessingScratch::default();
+    let mut output = Vec::new();
+    compute_output_rows_core(
+        &record.tandem_repeat_id,
+        &catalog_motifs,
+        &allele_refs,
+        &is_allele_carried,
+        &genotypes,
+        only_known_motifs,
+        &mut scratch,
+        &mut output,
+    );
+    // `tandem_repeat_id`, `catalog_motifs`, and ASCII digits/delimiters are valid UTF-8; discovered units come from
+    // `record.allele_sequences`, so fall back to lossy conversion only if a direct caller passed non-UTF-8 allele bytes.
+    match String::from_utf8(output) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     }
-    if only_known_motifs {
-        return output_rows;
-    }
-
-    // Since every copy of a catalog motif is marked before the search, the search can't currently find a unit equal
-    // to one; this filter keeps that rule explicit
-    let mut discovered_units_to_report: Vec<Vec<u8>> =
-        discovered_units.into_iter().filter(|unit| !uppercase_catalog_motifs.contains(unit)).collect();
-    // Most records have no discovered units, and then there is nothing to count in the alleles
-    if discovered_units_to_report.is_empty() {
-        return output_rows;
-    }
-    discovered_units_to_report.sort_by(|unit1, unit2| unit1.len().cmp(&unit2.len()).then_with(|| unit1.cmp(unit2)));
-    let unit_searcher = MultiplePatternSearcher::new(&discovered_units_to_report);
-    let mut repeat_count_by_unit_and_allele_index =
-        vec![vec![0u32; number_of_alleles]; discovered_units_to_report.len()];
-    for (allele_index, allele_sequence) in record.allele_sequences.iter().enumerate() {
-        if !is_allele_carried[allele_index] {
-            continue;
-        }
-        let repeat_count_by_unit = compute_longest_pure_segment_repeat_counts_in_unmarked_stretches(
-            allele_sequence,
-            &unit_searcher,
-            &unmarked_stretches_by_allele_index[allele_index],
-        );
-        for (unit_index, repeat_count) in repeat_count_by_unit.into_iter().enumerate() {
-            repeat_count_by_unit_and_allele_index[unit_index][allele_index] = repeat_count;
-        }
-    }
-    for (unit, repeat_count_by_allele_index) in
-        discovered_units_to_report.iter().zip(&repeat_count_by_unit_and_allele_index)
-    {
-        append_output_row(
-            &mut output_rows,
-            &record.tandem_repeat_id,
-            &String::from_utf8_lossy(unit),
-            &record.sample_genotypes,
-            repeat_count_by_allele_index,
-        );
-    }
-    output_rows
 }
 
 #[cfg(test)]
@@ -331,5 +689,23 @@ mod tests {
         );
         let record = parse_trgt_vcf_record(&line, 1).unwrap();
         assert_eq!(compute_output_rows_for_record(&record, false), "x\tCAG\t4,4\n");
+    }
+
+    #[test]
+    fn borrowed_fast_path_matches_owned_record_path_for_many_samples_and_lowercase_alleles() {
+        // Exercises pre-formatted allele counts (>4 samples), mixed diploid/haploid, lowercase alleles, and >=4 units
+        let ref_allele =
+            format!("t{}{}{}{}{}", "cag".repeat(3), "a".repeat(10), "gt".repeat(6), "ccg".repeat(4), "ttag".repeat(3));
+        let alt_allele = format!("T{}", "CAG".repeat(5));
+        let line = format!(
+            "chr1\t100\t.\t{}\t{}\t.\t.\tTRID=locus_big;MOTIFS=CAG\tGT\t0/1\t1/1\t0/0\t./.\t0|1\t1/.",
+            ref_allele, alt_allele
+        );
+        let record = parse_trgt_vcf_record(&line, 6).unwrap();
+        let expected = compute_output_rows_for_record(&record, false);
+        let mut scratch = RecordProcessingScratch::default();
+        let mut actual = Vec::new();
+        parse_and_compute_output_rows_into(&line, 6, false, &mut scratch, &mut actual).unwrap();
+        assert_eq!(String::from_utf8(actual).unwrap(), expected);
     }
 }

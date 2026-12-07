@@ -1,6 +1,8 @@
 //! Finding every copy of a motif in a sequence, counting the longest run of consecutive exact copies, and marking the
 //! bases that the copies cover. All sequences and motifs passed to these functions must already be uppercase.
 
+use memchr::memmem;
+
 use crate::multiple_pattern_search::MultiplePatternSearcher;
 
 /// Returns, for each prefix of `pattern`, the length of the longest proper prefix of that prefix that is also its
@@ -106,10 +108,224 @@ pub fn mark_bases_covered_by_copies(is_marked: &mut [bool], copy_start_positions
     let mut marked_up_to_position = 0;
     for &start_position in copy_start_positions {
         let end_position = start_position + motif_length;
-        for entry in &mut is_marked[start_position.max(marked_up_to_position)..end_position] {
-            *entry = true;
+        let fill_start = start_position.max(marked_up_to_position);
+        if fill_start < end_position {
+            is_marked[fill_start..end_position].fill(true);
+            marked_up_to_position = end_position;
         }
-        marked_up_to_position = marked_up_to_position.max(end_position);
+    }
+}
+
+/// Reusable scratch buffers for streaming strict-LPS counting without allocating match position lists.
+#[derive(Default)]
+pub struct StreamingPhaseScratch {
+    last_end_by_phase: Vec<usize>,
+    run_length_by_phase: Vec<u32>,
+    phase_offsets_by_unit: Vec<usize>,
+}
+
+/// A precompiled searcher for one uppercase motif, built once per record and reused across every allele.
+///
+/// Fuses searching, strict-LPS run counting, and optional base marking into a single streaming pass with zero
+/// per-occurrence heap allocations:
+/// - 1-byte motifs use SIMD `memchr` + tight run counting.
+/// - Non-self-overlapping motifs (`lps[m - 1] == 0`, ~90% of TR motifs) use SIMD `memmem` + direct copy-by-copy runs.
+/// - Self-overlapping motifs use SIMD `memmem` to skip gaps and KMP + `O(m)` phase arrays across overlapping regions,
+///   preserving strict `O(N)` worst-case time.
+pub struct PreparedMotifSearcher<'a> {
+    motif: &'a [u8],
+    /// Minimum shift between overlapping copies (`motif.len() - lps[motif.len() - 1]`).
+    minimum_shift: usize,
+    /// KMP failure table, populated only when `motif.len() > 1` and the motif can overlap itself.
+    kmp_lps: Vec<usize>,
+    /// SIMD substring finder, populated when `motif.len() > 1`.
+    finder: Option<memmem::Finder<'a>>,
+}
+
+impl<'a> PreparedMotifSearcher<'a> {
+    pub fn new(motif: &'a [u8]) -> Self {
+        let m = motif.len();
+        if m <= 1 {
+            return Self { motif, minimum_shift: m, kmp_lps: Vec::new(), finder: None };
+        }
+        let kmp_lps = compute_lengths_of_longest_prefix_that_is_also_a_suffix(motif);
+        let minimum_shift = m - kmp_lps[m - 1];
+        let finder = Some(memmem::Finder::new(motif));
+        if minimum_shift == m {
+            // Non-self-overlapping motif never needs the KMP table during search
+            Self { motif, minimum_shift, kmp_lps: Vec::new(), finder }
+        } else {
+            Self { motif, minimum_shift, kmp_lps, finder }
+        }
+    }
+
+    pub fn motif_len(&self) -> usize {
+        self.motif.len()
+    }
+
+    /// Returns `Some(copy_count)` if `sequence` is non-empty and consists entirely of exact consecutive copies of
+    /// `self.motif`. When true, `copy_count` is guaranteed to equal the strict LPS and every base is covered.
+    #[inline]
+    pub fn exact_full_repeat_copy_count(&self, sequence: &[u8]) -> Option<u32> {
+        let m = self.motif.len();
+        let len = sequence.len();
+        if m == 0 || len == 0 || len % m != 0 {
+            return None;
+        }
+        if &sequence[..m] == self.motif && sequence[..len - m] == sequence[m..] {
+            Some((len / m) as u32)
+        } else {
+            None
+        }
+    }
+
+    /// Computes the strict LPS of `self.motif` in `sequence`, and if `is_marked` is `Some`, sets to `true` every base
+    /// covered by any copy of `self.motif`.
+    pub fn compute_lps_and_optionally_mark(
+        &self,
+        sequence: &[u8],
+        mut is_marked: Option<&mut [bool]>,
+        scratch: &mut StreamingPhaseScratch,
+    ) -> u32 {
+        let m = self.motif.len();
+        if m == 0 || m > sequence.len() {
+            return 0;
+        }
+        if m == 1 {
+            let target = self.motif[0];
+            let mut pos = 0usize;
+            let mut longest_run = 0u32;
+            while pos < sequence.len() {
+                let Some(offset) = memchr::memchr(target, &sequence[pos..]) else {
+                    break;
+                };
+                let start = pos + offset;
+                let mut end = start + 1;
+                while end < sequence.len() && sequence[end] == target {
+                    end += 1;
+                }
+                let run_length = (end - start) as u32;
+                if run_length > longest_run {
+                    longest_run = run_length;
+                }
+                if let Some(ref mut marked) = is_marked {
+                    marked[start..end].fill(true);
+                }
+                // sequence[end] != target (or end == sequence.len()), so the next match can't start before end + 1
+                pos = end + 1;
+            }
+            return longest_run;
+        }
+
+        let finder = self.finder.as_ref().unwrap();
+        if self.minimum_shift == m {
+            // Copies cannot overlap, so every run is a contiguous chain of adjacent matches
+            let mut pos = 0usize;
+            let mut longest_run = 0u32;
+            while pos + m <= sequence.len() {
+                let Some(offset) = finder.find(&sequence[pos..]) else {
+                    break;
+                };
+                let run_start = pos + offset;
+                let mut run_end = run_start + m;
+                let mut run_copies = 1u32;
+                while run_end + m <= sequence.len() && &sequence[run_end..run_end + m] == self.motif {
+                    run_end += m;
+                    run_copies += 1;
+                }
+                if run_copies > longest_run {
+                    longest_run = run_copies;
+                }
+                if let Some(ref mut marked) = is_marked {
+                    marked[run_start..run_end].fill(true);
+                }
+                // No copy can overlap [run_end - m..run_end), and run_end itself didn't match
+                pos = run_end + 1;
+            }
+            return longest_run;
+        }
+
+        // Self-overlapping motif: SIMD `memmem` skips non-matching spans; once a match is found, KMP continues while
+        // `matched > 0` and streams occurrences into an O(m) phase table.
+        scratch.last_end_by_phase.clear();
+        scratch.last_end_by_phase.resize(m, usize::MAX);
+        scratch.run_length_by_phase.clear();
+        scratch.run_length_by_phase.resize(m, 0);
+
+        let last_end_by_phase = &mut scratch.last_end_by_phase;
+        let run_length_by_phase = &mut scratch.run_length_by_phase;
+        let mut marked_up_to = 0usize;
+        let mut longest_run = 0u32;
+
+        let mut record_match = |start_position: usize| {
+            let phase = start_position % m;
+            let run_length =
+                if last_end_by_phase[phase] == start_position { run_length_by_phase[phase] + 1 } else { 1 };
+            let end_position = start_position + m;
+            last_end_by_phase[phase] = end_position;
+            run_length_by_phase[phase] = run_length;
+            if run_length > longest_run {
+                longest_run = run_length;
+            }
+            if let Some(ref mut marked) = is_marked {
+                let fill_start = start_position.max(marked_up_to);
+                if fill_start < end_position {
+                    marked[fill_start..end_position].fill(true);
+                    marked_up_to = end_position;
+                }
+            }
+        };
+
+        let border_after_full_match = self.kmp_lps[m - 1];
+        let mut search_pos = 0usize;
+        while search_pos + m <= sequence.len() {
+            let Some(offset) = finder.find(&sequence[search_pos..]) else {
+                break;
+            };
+            let match_start = search_pos + offset;
+            record_match(match_start);
+            let mut matched = border_after_full_match;
+            let mut idx = match_start + m;
+            while idx < sequence.len() && matched > 0 {
+                let base = sequence[idx];
+                while matched > 0 && self.motif[matched] != base {
+                    matched = self.kmp_lps[matched - 1];
+                }
+                if self.motif[matched] == base {
+                    matched += 1;
+                    if matched == m {
+                        record_match(idx + 1 - m);
+                        matched = border_after_full_match;
+                    }
+                }
+                idx += 1;
+            }
+            // Either idx == sequence.len(), or matched == 0 after sequence[idx - 1], meaning no prefix of motif ends at
+            // idx - 1 and no unreported occurrence can start before idx.
+            search_pos = idx;
+        }
+        longest_run
+    }
+
+    /// Computes the strict LPS of `self.motif` restricted to copies lying wholly inside one of `unmarked_stretches`.
+    pub fn compute_lps_in_unmarked_stretches(
+        &self,
+        sequence: &[u8],
+        unmarked_stretches: &[(usize, usize)],
+        scratch: &mut StreamingPhaseScratch,
+    ) -> u32 {
+        let mut longest_run = 0u32;
+        for &(stretch_start, stretch_end) in unmarked_stretches {
+            if stretch_end - stretch_start < self.motif.len() {
+                continue;
+            }
+            let stretch_lps =
+                self.compute_lps_and_optionally_mark(&sequence[stretch_start..stretch_end], None, scratch);
+            if stretch_lps > longest_run {
+                longest_run = stretch_lps;
+            }
+        }
+        longest_run
     }
 }
 
@@ -122,26 +338,40 @@ pub fn mark_bases_covered_by_copies(is_marked: &mut [bool], copy_start_positions
 ///     (start, end) pairs, 0-based and end-exclusive, in increasing order
 pub fn find_unmarked_stretches(is_marked: &[bool]) -> Vec<(usize, usize)> {
     let mut unmarked_stretches = Vec::new();
-    let mut stretch_start = None;
-    for (position, &marked) in is_marked.iter().enumerate() {
-        match (marked, stretch_start) {
-            (false, None) => stretch_start = Some(position),
-            (true, Some(start_position)) => {
-                unmarked_stretches.push((start_position, position));
-                stretch_start = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(start_position) = stretch_start {
-        unmarked_stretches.push((start_position, is_marked.len()));
-    }
+    find_unmarked_stretches_into(is_marked, &mut unmarked_stretches);
     unmarked_stretches
+}
+
+/// Appends the maximal stretches of unmarked bases into `unmarked_stretches` (clearing it first).
+pub fn find_unmarked_stretches_into(is_marked: &[bool], unmarked_stretches: &mut Vec<(usize, usize)>) {
+    unmarked_stretches.clear();
+    let bytes: &[u8] = bools_as_bytes(is_marked);
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(unmarked_offset) = memchr::memchr(0, &bytes[pos..]) else {
+            break;
+        };
+        let stretch_start = pos + unmarked_offset;
+        let stretch_end = match memchr::memchr(1, &bytes[stretch_start + 1..]) {
+            Some(marked_offset) => stretch_start + 1 + marked_offset,
+            None => bytes.len(),
+        };
+        unmarked_stretches.push((stretch_start, stretch_end));
+        pos = stretch_end + 1;
+    }
+}
+
+/// Views a `&[bool]` as `&[u8]` (`false == 0`, `true == 1`) so SIMD `memchr` can scan stretches of unmarked bases.
+#[inline]
+fn bools_as_bytes(slice: &[bool]) -> &[u8] {
+    // SAFETY: Rust guarantees `size_of::<bool>() == 1`, `align_of::<bool>() == 1`, `false == 0u8`, `true == 1u8`.
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len()) }
 }
 
 /// Returns, for each of several units, its strict longest pure segment counting only copies that lie entirely in
 /// unmarked bases: the largest number of consecutive exact copies, starting at any position, none of which covers a
-/// marked base. All units are found in one pass over each unmarked stretch.
+/// marked base. All units are found in one pass over each unmarked stretch, streaming directly into an O(sum unit len)
+/// phase table without allocating per-occurrence position vectors.
 ///
 /// Args:
 ///     sequence: the uppercase sequence to search
@@ -155,24 +385,67 @@ pub fn compute_longest_pure_segment_repeat_counts_in_unmarked_stretches(
     unit_searcher: &MultiplePatternSearcher,
     unmarked_stretches: &[(usize, usize)],
 ) -> Vec<u32> {
-    let mut copy_start_positions_by_unit = vec![Vec::new(); unit_searcher.number_of_patterns()];
+    let mut scratch = StreamingPhaseScratch::default();
+    let mut longest_run_by_unit = vec![0u32; unit_searcher.number_of_patterns()];
+    compute_longest_pure_segment_repeat_counts_in_unmarked_stretches_into(
+        sequence,
+        unit_searcher,
+        unmarked_stretches,
+        &mut scratch,
+        &mut longest_run_by_unit,
+    );
+    longest_run_by_unit
+}
+
+/// Streaming version of [`compute_longest_pure_segment_repeat_counts_in_unmarked_stretches`] that reuses scratch and
+/// writes results directly into `longest_run_by_unit` (which must have length `unit_searcher.number_of_patterns()`).
+pub fn compute_longest_pure_segment_repeat_counts_in_unmarked_stretches_into(
+    sequence: &[u8],
+    unit_searcher: &MultiplePatternSearcher,
+    unmarked_stretches: &[(usize, usize)],
+    scratch: &mut StreamingPhaseScratch,
+    longest_run_by_unit: &mut [u32],
+) {
+    longest_run_by_unit.fill(0);
+    let number_of_units = unit_searcher.number_of_patterns();
+    if number_of_units == 0 || unmarked_stretches.is_empty() {
+        return;
+    }
+
+    scratch.phase_offsets_by_unit.clear();
+    let mut total_phases = 0usize;
+    for unit_index in 0..number_of_units {
+        scratch.phase_offsets_by_unit.push(total_phases);
+        total_phases += unit_searcher.pattern_length(unit_index);
+    }
+    scratch.last_end_by_phase.clear();
+    scratch.last_end_by_phase.resize(total_phases, usize::MAX);
+    scratch.run_length_by_phase.clear();
+    scratch.run_length_by_phase.resize(total_phases, 0);
+
+    let phase_offsets_by_unit = &scratch.phase_offsets_by_unit;
+    let last_end_by_phase = &mut scratch.last_end_by_phase;
+    let run_length_by_phase = &mut scratch.run_length_by_phase;
+
     for &(stretch_start, stretch_end) in unmarked_stretches {
         unit_searcher.find_all_occurrences_in_range(
             sequence,
             stretch_start,
             stretch_end,
-            |unit_index, start_position| copy_start_positions_by_unit[unit_index].push(start_position),
+            |unit_index, start_position| {
+                let unit_length = unit_searcher.pattern_length(unit_index);
+                let phase = if unit_length == 1 { 0 } else { start_position % unit_length };
+                let slot = phase_offsets_by_unit[unit_index] + phase;
+                let run_length =
+                    if last_end_by_phase[slot] == start_position { run_length_by_phase[slot] + 1 } else { 1 };
+                last_end_by_phase[slot] = start_position + unit_length;
+                run_length_by_phase[slot] = run_length;
+                if run_length > longest_run_by_unit[unit_index] {
+                    longest_run_by_unit[unit_index] = run_length;
+                }
+            },
         );
     }
-    // A copy and the copy just before it touch, so when both lie in unmarked bases they lie in the same stretch, and
-    // the copies of all stretches can be counted together
-    copy_start_positions_by_unit
-        .iter()
-        .enumerate()
-        .map(|(unit_index, copy_start_positions)| {
-            compute_longest_run_of_consecutive_copies(copy_start_positions, unit_searcher.pattern_length(unit_index))
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -325,17 +598,50 @@ mod tests {
     #[test]
     fn strict_count_matches_counting_from_every_start_position() {
         // Every sequence over A and C up to 12 bases long, with motifs including self-overlapping ones
+        let mut scratch = StreamingPhaseScratch::default();
         for sequence_length in 0..=12 {
             for number in 0..(1usize << sequence_length) {
                 let sequence: Vec<u8> = (0..sequence_length).map(|index| b"AC"[(number >> index) & 1]).collect();
                 for motif in [&b"A"[..], b"AC", b"AA", b"ACA", b"AAC", b"ACAC", b"ACACA", b"AACAA"] {
+                    let expected_lps =
+                        compute_longest_pure_segment_repeat_count_from_every_start_position(&sequence, motif);
                     assert_eq!(
                         compute_longest_pure_segment_repeat_count(&sequence, motif),
-                        compute_longest_pure_segment_repeat_count_from_every_start_position(&sequence, motif),
+                        expected_lps,
                         "sequence {} motif {}",
                         String::from_utf8_lossy(&sequence),
                         String::from_utf8_lossy(motif)
                     );
+
+                    // Verify PreparedMotifSearcher matches both LPS and marking bit-for-bit
+                    let searcher = PreparedMotifSearcher::new(motif);
+                    let mut expected_marked = vec![false; sequence.len()];
+                    mark_bases_covered_by_copies(
+                        &mut expected_marked,
+                        &find_all_occurrence_start_positions(&sequence, motif),
+                        motif.len(),
+                    );
+                    let mut actual_marked = vec![false; sequence.len()];
+                    let actual_lps =
+                        searcher.compute_lps_and_optionally_mark(&sequence, Some(&mut actual_marked), &mut scratch);
+                    assert_eq!(
+                        actual_lps,
+                        expected_lps,
+                        "PreparedMotifSearcher LPS mismatch: sequence {} motif {}",
+                        String::from_utf8_lossy(&sequence),
+                        String::from_utf8_lossy(motif)
+                    );
+                    assert_eq!(
+                        actual_marked,
+                        expected_marked,
+                        "PreparedMotifSearcher marking mismatch: sequence {} motif {}",
+                        String::from_utf8_lossy(&sequence),
+                        String::from_utf8_lossy(motif)
+                    );
+                    if let Some(full_count) = searcher.exact_full_repeat_copy_count(&sequence) {
+                        assert_eq!(full_count, expected_lps);
+                        assert!(expected_marked.iter().all(|&m| m));
+                    }
                 }
             }
         }

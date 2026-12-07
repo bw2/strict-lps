@@ -1,22 +1,30 @@
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
 
 use clap::Parser;
 use rayon::prelude::*;
 
 use strict_lps::cloud_storage_reading::is_cloud_storage_url;
 use strict_lps::output_writing::OutputDestination;
-use strict_lps::record_processing::{compute_output_rows_for_record, format_header_line};
+use strict_lps::record_processing::{format_header_line, parse_and_compute_output_rows_into, RecordProcessingScratch};
 use strict_lps::sequence_input::{describe_longest_repeat_in_sequence, parse_nucleotide_sequence};
-use strict_lps::vcf_reading::{open_vcf_for_reading, parse_sample_names_from_header_line, parse_trgt_vcf_record};
+use strict_lps::vcf_reading::{open_vcf_for_reading_with_thread_pool, parse_sample_names_from_header_line};
 
-/// Records are read and processed in batches of at most this many records, to bound memory.
-const MAXIMUM_NUMBER_OF_RECORDS_PER_BATCH: usize = 1000;
+/// Records are grouped into batches of at most this many records for parallel processing.
+const MAXIMUM_NUMBER_OF_RECORDS_PER_BATCH: usize = 2000;
 
-/// A batch also ends once its record lines add up to this many bytes, to bound memory when records are large.
-const MAXIMUM_NUMBER_OF_INPUT_BYTES_PER_BATCH: usize = 64 * 1024 * 1024;
+/// A batch also ends once its raw record bytes reach this threshold, bounding in-flight pipeline memory when records
+/// are wide (e.g. thousands of samples).
+const MAXIMUM_NUMBER_OF_INPUT_BYTES_PER_BATCH: usize = 16 * 1024 * 1024;
+
+/// Number of batches buffered between pipeline stages (reader -> compute -> writer).
+const PIPELINE_CHANNEL_CAPACITY: usize = 2;
 
 const WRITE_BUFFER_SIZE_IN_BYTES: usize = 1 << 20;
+
+/// Flush threshold for single-threaded streaming output buffer.
+const SINGLE_THREAD_OUTPUT_FLUSH_BYTES: usize = 64 * 1024;
 
 /// Computes the strict longest pure segment (LPS) of each motif in each allele of a TRGT VCF: the largest number of
 /// consecutive exact copies of the motif, starting at any position. Writes a table to stdout or to the --output file,
@@ -71,28 +79,50 @@ fn finish_output(output_writer: BufWriter<OutputDestination>) -> Result<(), Stri
     }
 }
 
-/// Computes the output rows of a batch of record lines on the thread pool, then writes them in record order.
-fn compute_and_write_output_rows_for_batch(
-    thread_pool: &rayon::ThreadPool,
-    batch_of_numbered_record_lines: &[(usize, String)],
-    number_of_samples: usize,
-    only_known_motifs: bool,
-    output_writer: &mut impl Write,
-) -> Result<(), String> {
-    let output_rows_by_record: Vec<Result<String, String>> = thread_pool.install(|| {
-        batch_of_numbered_record_lines
-            .par_iter()
-            .map(|(line_number, line)| {
-                parse_trgt_vcf_record(line, number_of_samples)
-                    .map(|record| compute_output_rows_for_record(&record, only_known_motifs))
-                    .map_err(|error_message| format!("line {}: {}", line_number, error_message))
-            })
-            .collect()
-    });
-    for output_rows in output_rows_by_record {
-        write_output(output_writer, output_rows?.as_bytes())?;
+/// Reads the next line's raw bytes (without its trailing `\n` or `\r\n`) by appending into `buffer`.
+/// Returns `Ok(None)` at EOF, or `Ok(Some((start, end)))` giving the line's byte range inside `buffer`.
+#[inline]
+fn read_raw_line_into(vcf_reader: &mut dyn BufRead, buffer: &mut Vec<u8>) -> io::Result<Option<(usize, usize)>> {
+    let start = buffer.len();
+    let bytes_read = vcf_reader.read_until(b'\n', buffer)?;
+    if bytes_read == 0 {
+        return Ok(None);
     }
-    Ok(())
+    let mut end = start + bytes_read;
+    if end > start && buffer[end - 1] == b'\n' {
+        end -= 1;
+    }
+    if end > start && buffer[end - 1] == b'\r' {
+        end -= 1;
+    }
+    buffer.truncate(end);
+    Ok(Some((start, end)))
+}
+
+/// A batch of raw VCF record lines stored contiguously in one byte buffer, avoiding per-line `String` allocations and
+/// moving UTF-8 validation onto worker threads.
+struct RawRecordBatch {
+    bytes: Vec<u8>,
+    /// `(line_number, start_offset, end_offset)` for each record in `bytes`.
+    lines: Vec<(usize, usize, usize)>,
+}
+
+impl RawRecordBatch {
+    fn new() -> Self {
+        Self { bytes: Vec::new(), lines: Vec::new() }
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.lines.clear();
+    }
+}
+
+/// Outcome of the background writer thread in multi-threaded pipeline mode.
+enum WriterOutcome {
+    Ok,
+    BrokenPipe,
+    Error(String),
 }
 
 fn run(command_line_arguments: &CommandLineArguments) -> Result<(), String> {
@@ -146,10 +176,17 @@ fn process_vcf(
     only_known_motifs: bool,
     output_path: Option<&Path>,
 ) -> Result<(), String> {
-    let thread_pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads as usize)
-        .build()
-        .map_err(|error| format!("could not start {} threads: {}", threads, error))?;
+    let thread_pool = if threads > 1 {
+        Some(Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads as usize)
+                .build()
+                .map_err(|error| format!("could not start {} threads: {}", threads, error))?,
+        ))
+    } else {
+        None
+    };
+
     // Creating the output file truncates it, so an output path that names the input VCF would destroy the input
     if let Some(output_path) = output_path {
         let canonical_output_path = std::fs::canonicalize(output_path).ok();
@@ -159,7 +196,7 @@ fn process_vcf(
     }
     // The VCF is opened before the output file is created, so that a VCF that can't be read leaves an existing
     // output file untouched
-    let vcf_reader = open_vcf_for_reading(vcf_path_or_url)?;
+    let vcf_reader = open_vcf_for_reading_with_thread_pool(vcf_path_or_url, thread_pool.clone())?;
     // Only a regular file, or one this run creates, may be deleted on failure. Deleting a device such as /dev/null, a
     // named pipe or a symlink would remove something the run didn't make.
     let output_path_to_delete_on_failure =
@@ -167,8 +204,18 @@ fn process_vcf(
             Ok(metadata) => metadata.is_file(),
             Err(error) => error.kind() == io::ErrorKind::NotFound,
         });
-    let output_writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE_IN_BYTES, OutputDestination::open(output_path)?);
-    let result = write_output_table(vcf_reader, vcf_path_or_url, &thread_pool, only_known_motifs, output_writer);
+    let output_destination = OutputDestination::open_with_thread_pool(output_path, thread_pool.clone())?;
+    let buffer_capacity = if matches!(output_destination, OutputDestination::ParallelGzipFile(_)) {
+        // ParallelGzipWriter already buffers uncompressed chunks internally
+        0
+    } else {
+        WRITE_BUFFER_SIZE_IN_BYTES
+    };
+    let output_writer = BufWriter::with_capacity(buffer_capacity, output_destination);
+    let result = match thread_pool {
+        None => write_output_table_single_threaded(vcf_reader, vcf_path_or_url, only_known_motifs, output_writer),
+        Some(pool) => write_output_table_pipelined(vcf_reader, vcf_path_or_url, pool, only_known_motifs, output_writer),
+    };
     if result.is_err() {
         if let Some(output_path) = output_path_to_delete_on_failure {
             // The run already failed, so a failure to delete the partial file adds nothing to report
@@ -178,61 +225,280 @@ fn process_vcf(
     result
 }
 
-/// Reads the VCF's lines, computes the output rows in batches on the thread pool, and writes them in record order.
-fn write_output_table(
-    vcf_reader: Box<dyn BufRead>,
+/// Reads header lines until `#CHROM`, writes the output header line, and returns `(number_of_samples, last_line_number)`.
+fn read_and_write_header(
+    vcf_reader: &mut dyn BufRead,
     vcf_path_or_url: &str,
-    thread_pool: &rayon::ThreadPool,
-    only_known_motifs: bool,
-    mut output_writer: BufWriter<OutputDestination>,
-) -> Result<(), String> {
-    let mut number_of_samples = None;
-    let mut batch_of_numbered_record_lines = Vec::new();
-    let mut number_of_input_bytes_in_batch = 0;
-    for (line_index, line) in vcf_reader.lines().enumerate() {
-        let line_number = line_index + 1;
-        let line =
-            line.map_err(|error| format!("could not read line {} of {}: {}", line_number, vcf_path_or_url, error))?;
+    output_writer: &mut impl Write,
+) -> Result<(usize, usize), String> {
+    let mut line_buffer = Vec::new();
+    let mut line_number = 0usize;
+    loop {
+        line_buffer.clear();
+        let Some((start, end)) = read_raw_line_into(vcf_reader, &mut line_buffer)
+            .map_err(|error| format!("could not read line {} of {}: {}", line_number + 1, vcf_path_or_url, error))?
+        else {
+            return Err(format!("{} has no #CHROM header line", vcf_path_or_url));
+        };
+        line_number += 1;
+        let line = std::str::from_utf8(&line_buffer[start..end]).map_err(|_| {
+            format!("could not read line {} of {}: stream did not contain valid UTF-8", line_number, vcf_path_or_url)
+        })?;
         if line.is_empty() || line.starts_with("##") {
             continue;
         }
         if line.starts_with('#') {
-            if number_of_samples.is_some() {
-                return Err(format!("line {}: a second #CHROM header line", line_number));
+            let sample_names = parse_sample_names_from_header_line(line);
+            write_output(output_writer, format_header_line(&sample_names).as_bytes())?;
+            return Ok((sample_names.len(), line_number));
+        }
+        return Err(format!("line {}: a record before the #CHROM header line", line_number));
+    }
+}
+
+/// Single-threaded streaming path: avoids Rayon startup and batch buffering, keeping buffers hot in cache.
+fn write_output_table_single_threaded(
+    mut vcf_reader: Box<dyn BufRead + Send>,
+    vcf_path_or_url: &str,
+    only_known_motifs: bool,
+    mut output_writer: BufWriter<OutputDestination>,
+) -> Result<(), String> {
+    let (number_of_samples, mut line_number) =
+        read_and_write_header(&mut *vcf_reader, vcf_path_or_url, &mut output_writer)?;
+    let mut line_buffer = Vec::new();
+    let mut scratch = RecordProcessingScratch::default();
+    let mut output_buffer = Vec::with_capacity(SINGLE_THREAD_OUTPUT_FLUSH_BYTES * 2);
+
+    loop {
+        line_buffer.clear();
+        let Some((start, end)) = read_raw_line_into(&mut *vcf_reader, &mut line_buffer)
+            .map_err(|error| format!("could not read line {} of {}: {}", line_number + 1, vcf_path_or_url, error))?
+        else {
+            break;
+        };
+        line_number += 1;
+        let line_bytes = &line_buffer[start..end];
+        if line_bytes.is_empty() || line_bytes.starts_with(b"##") {
+            if std::str::from_utf8(line_bytes).is_err() {
+                return Err(format!(
+                    "could not read line {} of {}: stream did not contain valid UTF-8",
+                    line_number, vcf_path_or_url
+                ));
             }
-            let sample_names = parse_sample_names_from_header_line(&line);
-            write_output(&mut output_writer, format_header_line(&sample_names).as_bytes())?;
-            number_of_samples = Some(sample_names.len());
             continue;
         }
-        let Some(number_of_samples) = number_of_samples else {
-            return Err(format!("line {}: a record before the #CHROM header line", line_number));
-        };
-        number_of_input_bytes_in_batch += line.len();
-        batch_of_numbered_record_lines.push((line_number, line));
-        if batch_of_numbered_record_lines.len() >= MAXIMUM_NUMBER_OF_RECORDS_PER_BATCH
-            || number_of_input_bytes_in_batch >= MAXIMUM_NUMBER_OF_INPUT_BYTES_PER_BATCH
-        {
-            compute_and_write_output_rows_for_batch(
-                thread_pool,
-                &batch_of_numbered_record_lines,
-                number_of_samples,
-                only_known_motifs,
-                &mut output_writer,
-            )?;
-            batch_of_numbered_record_lines.clear();
-            number_of_input_bytes_in_batch = 0;
+        if line_bytes[0] == b'#' {
+            return Err(format!("line {}: a second #CHROM header line", line_number));
+        }
+        let line = std::str::from_utf8(line_bytes).map_err(|_| {
+            format!("could not read line {} of {}: stream did not contain valid UTF-8", line_number, vcf_path_or_url)
+        })?;
+        parse_and_compute_output_rows_into(
+            line,
+            number_of_samples,
+            only_known_motifs,
+            &mut scratch,
+            &mut output_buffer,
+        )
+        .map_err(|error_message| format!("line {}: {}", line_number, error_message))?;
+        if output_buffer.len() >= SINGLE_THREAD_OUTPUT_FLUSH_BYTES {
+            write_output(&mut output_writer, &output_buffer)?;
+            output_buffer.clear();
         }
     }
-    let Some(number_of_samples) = number_of_samples else {
-        return Err(format!("{} has no #CHROM header line", vcf_path_or_url));
-    };
-    compute_and_write_output_rows_for_batch(
-        thread_pool,
-        &batch_of_numbered_record_lines,
-        number_of_samples,
-        only_known_motifs,
-        &mut output_writer,
-    )?;
+    if !output_buffer.is_empty() {
+        write_output(&mut output_writer, &output_buffer)?;
+    }
     finish_output(output_writer)
+}
+
+/// Processes a batch of raw record lines in parallel on `thread_pool`, returning one contiguous byte buffer per Rayon
+/// chunk in exact record order.
+fn compute_output_chunks_for_batch(
+    thread_pool: &rayon::ThreadPool,
+    batch: &RawRecordBatch,
+    vcf_path_or_url: &str,
+    number_of_samples: usize,
+    only_known_motifs: bool,
+) -> Result<Vec<Vec<u8>>, String> {
+    if batch.lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let number_of_threads = thread_pool.current_num_threads().max(1);
+    let target_chunks = number_of_threads * 4;
+    let chunk_size = batch.lines.len().div_ceil(target_chunks).max(1);
+
+    let chunk_results: Vec<Result<Vec<u8>, String>> = thread_pool.install(|| {
+        batch
+            .lines
+            .par_chunks(chunk_size)
+            .map_init(RecordProcessingScratch::default, |scratch, chunk| {
+                let mut output = Vec::new();
+                for &(line_number, start, end) in chunk {
+                    let line = std::str::from_utf8(&batch.bytes[start..end]).map_err(|_| {
+                        format!(
+                            "could not read line {} of {}: stream did not contain valid UTF-8",
+                            line_number, vcf_path_or_url
+                        )
+                    })?;
+                    parse_and_compute_output_rows_into(
+                        line,
+                        number_of_samples,
+                        only_known_motifs,
+                        scratch,
+                        &mut output,
+                    )
+                    .map_err(|error_message| format!("line {}: {}", line_number, error_message))?;
+                }
+                Ok(output)
+            })
+            .collect()
+    });
+
+    let mut output_chunks = Vec::with_capacity(chunk_results.len());
+    for chunk_result in chunk_results {
+        let chunk_bytes = chunk_result?;
+        if !chunk_bytes.is_empty() {
+            output_chunks.push(chunk_bytes);
+        }
+    }
+    Ok(output_chunks)
+}
+
+/// 3-stage concurrent pipeline for `--threads > 1`:
+/// 1. Reader thread reads raw lines (using parallel BGZF decompression when applicable) into recycled batch buffers.
+/// 2. Coordinator dispatches each batch across `thread_pool` with per-worker scratch reuse.
+/// 3. Writer thread writes & compresses (using parallel gzip when `--output *.gz`) completed batches in record order.
+fn write_output_table_pipelined(
+    mut vcf_reader: Box<dyn BufRead + Send>,
+    vcf_path_or_url: &str,
+    thread_pool: Arc<rayon::ThreadPool>,
+    only_known_motifs: bool,
+    mut output_writer: BufWriter<OutputDestination>,
+) -> Result<(), String> {
+    let (number_of_samples, header_line_number) =
+        read_and_write_header(&mut *vcf_reader, vcf_path_or_url, &mut output_writer)?;
+
+    let (raw_batch_tx, raw_batch_rx) = mpsc::sync_channel::<Result<RawRecordBatch, String>>(PIPELINE_CHANNEL_CAPACITY);
+    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<RawRecordBatch>(PIPELINE_CHANNEL_CAPACITY + 2);
+    let (output_batch_tx, output_batch_rx) = mpsc::sync_channel::<Vec<Vec<u8>>>(PIPELINE_CHANNEL_CAPACITY);
+
+    let vcf_path_owned = vcf_path_or_url.to_string();
+    let reader_handle = std::thread::spawn(move || {
+        let mut line_number = header_line_number;
+        let mut batch = RawRecordBatch::new();
+        loop {
+            let line_span = match read_raw_line_into(&mut *vcf_reader, &mut batch.bytes) {
+                Ok(span) => span,
+                Err(error) => {
+                    let _ = raw_batch_tx.send(Err(format!(
+                        "could not read line {} of {}: {}",
+                        line_number + 1,
+                        vcf_path_owned,
+                        error
+                    )));
+                    return;
+                }
+            };
+            let Some((start, end)) = line_span else {
+                if !batch.lines.is_empty() {
+                    let _ = raw_batch_tx.send(Ok(batch));
+                }
+                return;
+            };
+            line_number += 1;
+            let line_bytes = &batch.bytes[start..end];
+            if line_bytes.is_empty() || line_bytes.starts_with(b"##") {
+                if std::str::from_utf8(line_bytes).is_err() {
+                    let _ = raw_batch_tx.send(Err(format!(
+                        "could not read line {} of {}: stream did not contain valid UTF-8",
+                        line_number, vcf_path_owned
+                    )));
+                    return;
+                }
+                batch.bytes.truncate(start);
+                continue;
+            }
+            if line_bytes[0] == b'#' {
+                let _ = raw_batch_tx.send(Err(format!("line {}: a second #CHROM header line", line_number)));
+                return;
+            }
+            batch.lines.push((line_number, start, end));
+            if batch.lines.len() >= MAXIMUM_NUMBER_OF_RECORDS_PER_BATCH
+                || batch.bytes.len() >= MAXIMUM_NUMBER_OF_INPUT_BYTES_PER_BATCH
+            {
+                let completed_batch =
+                    std::mem::replace(&mut batch, recycle_rx.try_recv().unwrap_or_else(|_| RawRecordBatch::new()));
+                batch.clear();
+                if raw_batch_tx.send(Ok(completed_batch)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+
+    let writer_handle = std::thread::spawn(move || -> WriterOutcome {
+        while let Ok(output_chunks) = output_batch_rx.recv() {
+            for chunk in output_chunks {
+                if let Err(error) = output_writer.write_all(&chunk) {
+                    if error.kind() == io::ErrorKind::BrokenPipe {
+                        return WriterOutcome::BrokenPipe;
+                    }
+                    return WriterOutcome::Error(format!("could not write the output: {}", error));
+                }
+            }
+        }
+        match output_writer.into_inner().map_err(|error| error.into_error()).and_then(OutputDestination::finish) {
+            Ok(()) => WriterOutcome::Ok,
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => WriterOutcome::BrokenPipe,
+            Err(error) => WriterOutcome::Error(format!("could not write the output: {}", error)),
+        }
+    });
+
+    let mut pipeline_error: Option<String> = None;
+    while let Ok(batch_result) = raw_batch_rx.recv() {
+        let mut batch = match batch_result {
+            Ok(batch) => batch,
+            Err(error_message) => {
+                pipeline_error = Some(error_message);
+                break;
+            }
+        };
+        let output_chunks = match compute_output_chunks_for_batch(
+            &thread_pool,
+            &batch,
+            vcf_path_or_url,
+            number_of_samples,
+            only_known_motifs,
+        ) {
+            Ok(chunks) => chunks,
+            Err(error_message) => {
+                pipeline_error = Some(error_message);
+                break;
+            }
+        };
+        batch.clear();
+        let _ = recycle_tx.try_send(batch);
+        if !output_chunks.is_empty() && output_batch_tx.send(output_chunks).is_err() {
+            // Writer exited early (BrokenPipe or write error)
+            break;
+        }
+    }
+
+    // Signal both background threads to wind down cleanly before joining
+    drop(raw_batch_rx);
+    drop(recycle_tx);
+    drop(output_batch_tx);
+
+    let _ = reader_handle.join();
+    let writer_outcome = writer_handle.join().unwrap_or_else(|_| WriterOutcome::Error("writer thread panicked".into()));
+
+    if let Some(error_message) = pipeline_error {
+        return Err(error_message);
+    }
+    match writer_outcome {
+        WriterOutcome::Ok => Ok(()),
+        WriterOutcome::BrokenPipe => std::process::exit(0),
+        WriterOutcome::Error(error_message) => Err(error_message),
+    }
 }

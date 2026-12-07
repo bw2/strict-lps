@@ -7,6 +7,7 @@
 //! GOOGLE_SKIP_SIGNATURE or AWS_SKIP_SIGNATURE to true reads public buckets without credentials.
 
 use std::io::{self, Read};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use bytes::Bytes;
 use futures::stream::{BoxStream, StreamExt};
@@ -14,6 +15,11 @@ use object_store::aws::{resolve_bucket_region, AmazonS3Builder, AmazonS3ConfigKe
 use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::path::Path as ObjectPath;
 use object_store::{ClientOptions, ObjectStore, ObjectStoreExt};
+
+/// Number of HTTP/TLS chunks prefetched asynchronously ahead of the synchronous consumer.
+/// At typical 16-64 KB chunk sizes this holds roughly 8-32 MB in flight so network I/O and TLS decryption
+/// overlap completely with decompression, LPS computation, and output writing.
+const PREFETCH_CHUNK_CHANNEL_CAPACITY: usize = 512;
 
 /// Returns whether the text is a gs:// or s3:// URL.
 ///
@@ -44,25 +50,50 @@ pub fn split_cloud_storage_url(url: &str) -> Result<(&str, &str, &str), String> 
 }
 
 /// Reads an object's bytes, which object_store delivers as an asynchronous stream of chunks, through the synchronous
-/// `Read` interface. Each time its current chunk runs out, it waits for the next one on its own single-threaded
-/// runtime.
+/// `Read` interface. A background thread continuously drives the Tokio runtime and prefetches chunks into a bounded
+/// channel so network download and TLS decryption run concurrently with decompression and processing.
 pub struct CloudStorageObjectReader {
-    runtime: tokio::runtime::Runtime,
-    chunk_stream: BoxStream<'static, object_store::Result<Bytes>>,
+    chunk_receiver: Receiver<object_store::Result<Bytes>>,
     current_chunk: Bytes,
+    pending_error: Option<io::Error>,
+    reached_end_of_stream: bool,
 }
 
 impl CloudStorageObjectReader {
-    /// Creates a reader over a stream of chunks.
+    /// Creates a reader over a stream of chunks, prefetching them on a dedicated background thread.
     ///
     /// Args:
     ///     runtime: the runtime that drives the stream
     ///     chunk_stream: the object's bytes, in order
     pub fn new(
         runtime: tokio::runtime::Runtime,
-        chunk_stream: BoxStream<'static, object_store::Result<Bytes>>,
+        mut chunk_stream: BoxStream<'static, object_store::Result<Bytes>>,
     ) -> Self {
-        CloudStorageObjectReader { runtime, chunk_stream, current_chunk: Bytes::new() }
+        let (chunk_sender, chunk_receiver) = mpsc::sync_channel(PREFETCH_CHUNK_CHANNEL_CAPACITY);
+        std::thread::spawn(move || {
+            runtime.block_on(async move {
+                while let Some(chunk_result) = chunk_stream.next().await {
+                    match chunk_result {
+                        Ok(chunk) if chunk.is_empty() => continue,
+                        Ok(chunk) => {
+                            if chunk_sender.send(Ok(chunk)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = chunk_sender.send(Err(error));
+                            break;
+                        }
+                    }
+                }
+            });
+        });
+        CloudStorageObjectReader {
+            chunk_receiver,
+            current_chunk: Bytes::new(),
+            pending_error: None,
+            reached_end_of_stream: false,
+        }
     }
 }
 
@@ -71,18 +102,53 @@ impl Read for CloudStorageObjectReader {
         if buffer.is_empty() {
             return Ok(0);
         }
-        // A stream may deliver empty chunks, so wait until there is at least one byte or the stream ends
-        while self.current_chunk.is_empty() {
-            match self.runtime.block_on(self.chunk_stream.next()) {
-                Some(Ok(chunk)) => self.current_chunk = chunk,
-                Some(Err(error)) => return Err(io::Error::other(error)),
-                None => return Ok(0),
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        if self.current_chunk.is_empty() {
+            if self.reached_end_of_stream {
+                return Ok(0);
+            }
+            match self.chunk_receiver.recv() {
+                Ok(Ok(chunk)) => self.current_chunk = chunk,
+                Ok(Err(error)) => {
+                    self.reached_end_of_stream = true;
+                    return Err(io::Error::other(error));
+                }
+                Err(_) => {
+                    self.reached_end_of_stream = true;
+                    return Ok(0);
+                }
             }
         }
-        let number_of_bytes = buffer.len().min(self.current_chunk.len());
-        buffer[..number_of_bytes].copy_from_slice(&self.current_chunk[..number_of_bytes]);
-        self.current_chunk = self.current_chunk.slice(number_of_bytes..);
-        Ok(number_of_bytes)
+
+        let mut total_copied = 0usize;
+        loop {
+            let remaining_space = buffer.len() - total_copied;
+            let bytes_to_copy = remaining_space.min(self.current_chunk.len());
+            buffer[total_copied..total_copied + bytes_to_copy].copy_from_slice(&self.current_chunk[..bytes_to_copy]);
+            self.current_chunk = self.current_chunk.slice(bytes_to_copy..);
+            total_copied += bytes_to_copy;
+
+            if total_copied == buffer.len() || !self.current_chunk.is_empty() {
+                break;
+            }
+            // Drain any already-prefetched chunks without blocking so a 1 MB BufReader fills in one read() call
+            match self.chunk_receiver.try_recv() {
+                Ok(Ok(chunk)) => self.current_chunk = chunk,
+                Ok(Err(error)) => {
+                    self.reached_end_of_stream = true;
+                    self.pending_error = Some(io::Error::other(error));
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.reached_end_of_stream = true;
+                    break;
+                }
+            }
+        }
+        Ok(total_copied)
     }
 }
 

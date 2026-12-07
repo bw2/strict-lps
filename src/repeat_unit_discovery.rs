@@ -7,7 +7,6 @@
 
 use std::cmp::Reverse;
 
-use crate::longest_pure_segment::compute_lengths_of_longest_prefix_that_is_also_a_suffix;
 #[cfg(test)]
 use crate::longest_pure_segment::find_unmarked_stretches;
 
@@ -51,8 +50,22 @@ impl PeriodicSegment {
     }
 }
 
+/// Reusable scratch buffers for repeat discovery, so worker threads avoid repeated heap allocations across alleles.
+#[derive(Default)]
+pub struct RepeatDiscoveryScratch {
+    candidate_segments: Vec<PeriodicSegment>,
+    split_right_segments: Vec<PeriodicSegment>,
+    /// Previously found primitive runs `(start, end, unit_length)` relative to the current stretch, sorted by their
+    /// Fine & Wilf dead-zone start `start + unit_length - 1`.
+    active_dead_zone_runs: Vec<(usize, usize, usize)>,
+    newly_found_runs: Vec<(usize, usize, usize)>,
+}
+
 /// Returns whether a unit is primitive, i.e. not a repetition of a shorter string (AAAA and ATAT are not primitive;
 /// they are A and AT repeated).
+///
+/// A non-empty string of length `n` is non-primitive iff it has a period `n / q` for some prime factor `q` of `n`.
+/// Checking only prime-factor periods avoids heap allocation and compares slices directly.
 ///
 /// Args:
 ///     unit: the unit to check
@@ -60,131 +73,229 @@ impl PeriodicSegment {
 /// Returns:
 ///     true if the unit is non-empty and primitive
 pub fn is_primitive_unit(unit: &[u8]) -> bool {
-    if unit.is_empty() {
-        return false;
-    }
-    let lengths_of_longest_prefix_that_is_also_a_suffix = compute_lengths_of_longest_prefix_that_is_also_a_suffix(unit);
-    // The unit is a repetition of a shorter string exactly when its smallest period is shorter than it and divides
-    // its length
-    let smallest_period = unit.len() - lengths_of_longest_prefix_that_is_also_a_suffix[unit.len() - 1];
-    smallest_period == unit.len() || unit.len() % smallest_period != 0
-}
-
-/// Adds to `candidate_segments` every periodic segment inside the stretch whose unit is primitive and whose whole
-/// copies meet the discovery thresholds. For each unit length k from 1 to a third of the stretch length, looks for
-/// maximal runs of positions whose base equals the base k positions later: a run of R such positions starting at p
-/// is a periodic segment of R + k bases starting at p. Only the last position of each window just long enough to
-/// qualify is compared at first; a mismatch there rules out every start in the window, and a match is extended to
-/// the whole run.
-///
-/// Args:
-///     sequence: the allele sequence
-///     stretch_start: the first base of the unmarked stretch
-///     stretch_end: one past the last base of the unmarked stretch
-///     candidate_segments: the list to add to
-fn find_candidate_segments_in_unmarked_stretch(
-    sequence: &[u8],
-    stretch_start: usize,
-    stretch_end: usize,
-    candidate_segments: &mut Vec<PeriodicSegment>,
-) {
-    let stretch_length = stretch_end - stretch_start;
-    for unit_length in 1..=stretch_length / MINIMUM_NUMBER_OF_COPIES_FOR_DISCOVERY {
-        let minimum_number_of_copies =
-            MINIMUM_NUMBER_OF_COPIES_FOR_DISCOVERY.max(MINIMUM_NUMBER_OF_BASES_FOR_DISCOVERY.div_ceil(unit_length));
-        // A segment with this many equal positions has exactly minimum_number_of_copies whole copies
-        let minimum_number_of_equal_positions = (minimum_number_of_copies - 1) * unit_length;
-        // Positions from here on have no base unit_length positions later inside the stretch
-        let end_of_compared_positions = stretch_end - unit_length;
-        let mut first_position_not_yet_searched = stretch_start;
-        while first_position_not_yet_searched + minimum_number_of_equal_positions <= end_of_compared_positions {
-            // Any long enough run that starts between first_position_not_yet_searched and this probe position
-            // contains the probe position, so a mismatch here rules all of those starts out
-            let probe_position = first_position_not_yet_searched + minimum_number_of_equal_positions - 1;
-            if sequence[probe_position] != sequence[probe_position + unit_length] {
-                first_position_not_yet_searched = probe_position + 1;
-                continue;
+    let length = unit.len();
+    match length {
+        0 => false,
+        1 => true,
+        2 => unit[0] != unit[1],
+        3 => !(unit[0] == unit[1] && unit[1] == unit[2]),
+        4 => unit[0..2] != unit[2..4],
+        _ => {
+            let mut remaining = length;
+            let mut divisor = 2usize;
+            while divisor * divisor <= remaining {
+                if remaining % divisor == 0 {
+                    let period = length / divisor;
+                    if unit[..length - period] == unit[period..] {
+                        return false;
+                    }
+                    while remaining % divisor == 0 {
+                        remaining /= divisor;
+                    }
+                }
+                divisor += if divisor == 2 { 1 } else { 2 };
             }
-            // The position before first_position_not_yet_searched is a mismatch or outside the stretch, so the run
-            // can't extend before it
-            let mut run_start = probe_position;
-            while run_start > first_position_not_yet_searched
-                && sequence[run_start - 1] == sequence[run_start - 1 + unit_length]
-            {
-                run_start -= 1;
+            if remaining > 1 {
+                let period = length / remaining;
+                if unit[..length - period] == unit[period..] {
+                    return false;
+                }
             }
-            let mut run_end = probe_position + 1;
-            while run_end < end_of_compared_positions && sequence[run_end] == sequence[run_end + unit_length] {
-                run_end += 1;
-            }
-            let periodic_segment =
-                PeriodicSegment { start_position: run_start, end_position: run_end + unit_length, unit_length };
-            // Every unit inside a periodic segment is a rotation of its first unit, and a rotation of a primitive
-            // unit is primitive, so checking the first unit is enough
-            if periodic_segment.meets_discovery_thresholds()
-                && is_primitive_unit(&sequence[run_start..run_start + unit_length])
-            {
-                candidate_segments.push(periodic_segment);
-            }
-            // run_end is a mismatch or the end of the compared positions
-            first_position_not_yet_searched = run_end + 1;
+            true
         }
     }
 }
 
-/// Removes a newly marked run's bases from the candidate segments. A segment that overlaps the run keeps the parts
-/// on either side of it that still meet the thresholds; the others stay as they are.
+/// Adds to `candidate_segments` every periodic segment inside `sequence[stretch_start..stretch_end]` whose unit is
+/// primitive and whose whole copies meet the discovery thresholds.
+///
+/// For each unit length `k` from 1 to a third of the stretch length, looks for maximal runs of positions whose base
+/// equals the base `k` positions later. Only the end of each window just long enough to qualify is probed at first; a
+/// mismatch there rules out every start in the window.
+///
+/// Previously discovered primitive runs `[a, b)` of shorter period `p < k` also prune the search via Fine & Wilf's
+/// periodicity lemma: any primitive segment of period `k > p` with at least 3 copies overlaps `[a, b)` by fewer than
+/// `p + k` bases, so it can contain no equal-at-distance-`k` position in `[a + p - 1, b - p - k + 1)`. Skipping these
+/// dead zones eliminates the `O(L^2 / p)` blowup on long periodic stretches (such as homopolymers or novel expansions).
+fn find_candidate_segments_in_unmarked_stretch_with_scratch(
+    sequence: &[u8],
+    stretch_start: usize,
+    stretch_end: usize,
+    active_dead_zone_runs: &mut Vec<(usize, usize, usize)>,
+    newly_found_runs: &mut Vec<(usize, usize, usize)>,
+    candidate_segments: &mut Vec<PeriodicSegment>,
+) {
+    let stretch = &sequence[stretch_start..stretch_end];
+    let stretch_length = stretch.len();
+    if stretch_length < MINIMUM_NUMBER_OF_BASES_FOR_DISCOVERY {
+        return;
+    }
+    active_dead_zone_runs.clear();
+    newly_found_runs.clear();
+
+    for unit_length in 1..=stretch_length / MINIMUM_NUMBER_OF_COPIES_FOR_DISCOVERY {
+        if !newly_found_runs.is_empty() {
+            active_dead_zone_runs.append(newly_found_runs);
+            active_dead_zone_runs.sort_unstable_by_key(|&(start, _, period)| start + period - 1);
+        }
+        if !active_dead_zone_runs.is_empty() {
+            // [start + period - 1, end - period - unit_length + 1) is non-empty iff end - start > 2*period + unit_length - 2
+            active_dead_zone_runs.retain(|&(start, end, period)| end - start > 2 * period + unit_length - 2);
+        }
+
+        let minimum_number_of_copies =
+            MINIMUM_NUMBER_OF_COPIES_FOR_DISCOVERY.max(MINIMUM_NUMBER_OF_BASES_FOR_DISCOVERY.div_ceil(unit_length));
+        // A segment with this many equal positions has at least minimum_number_of_copies whole copies.
+        // Because MINIMUM_NUMBER_OF_COPIES_FOR_DISCOVERY == 3 and MINIMUM_NUMBER_OF_BASES_FOR_DISCOVERY == 9,
+        // minimum_number_of_equal_positions is always at least 6 (8 for k=1,2; 6 for k=3; 2k >= 8 for k>=4).
+        let minimum_number_of_equal_positions = (minimum_number_of_copies - 1) * unit_length;
+        let end_of_compared_positions = stretch_length - unit_length;
+        let left = &stretch[..end_of_compared_positions];
+        let right = &stretch[unit_length..];
+        let mut first_position_not_yet_searched = 0usize;
+
+        if active_dead_zone_runs.is_empty() {
+            while first_position_not_yet_searched + minimum_number_of_equal_positions <= end_of_compared_positions {
+                let probe_position = first_position_not_yet_searched + minimum_number_of_equal_positions - 1;
+                // Unrolling 3 probe checks rejects >98% of random windows without entering the extension loops
+                if left[probe_position] != right[probe_position] {
+                    first_position_not_yet_searched = probe_position + 1;
+                    continue;
+                }
+                if left[probe_position - 1] != right[probe_position - 1] {
+                    first_position_not_yet_searched = probe_position;
+                    continue;
+                }
+                if left[probe_position - 2] != right[probe_position - 2] {
+                    first_position_not_yet_searched = probe_position - 1;
+                    continue;
+                }
+                let mut run_start = probe_position - 2;
+                while run_start > first_position_not_yet_searched && left[run_start - 1] == right[run_start - 1] {
+                    run_start -= 1;
+                }
+                let mut run_end = probe_position + 1;
+                while run_end < end_of_compared_positions && left[run_end] == right[run_end] {
+                    run_end += 1;
+                }
+                if run_end - run_start >= minimum_number_of_equal_positions
+                    && is_primitive_unit(&stretch[run_start..run_start + unit_length])
+                {
+                    let segment_end = run_end + unit_length;
+                    candidate_segments.push(PeriodicSegment {
+                        start_position: stretch_start + run_start,
+                        end_position: stretch_start + segment_end,
+                        unit_length,
+                    });
+                    newly_found_runs.push((run_start, segment_end, unit_length));
+                }
+                first_position_not_yet_searched = run_end + 1;
+            }
+        } else {
+            let mut active_run_index = 0usize;
+            while first_position_not_yet_searched + minimum_number_of_equal_positions <= end_of_compared_positions {
+                let probe_position = first_position_not_yet_searched + minimum_number_of_equal_positions - 1;
+                let mut skipped_dead_zone = false;
+                while active_run_index < active_dead_zone_runs.len() {
+                    let (run_start, run_end, period) = active_dead_zone_runs[active_run_index];
+                    let dead_zone_start = run_start + period - 1;
+                    if dead_zone_start > probe_position {
+                        break;
+                    }
+                    let dead_zone_end = run_end - period - unit_length + 1;
+                    if probe_position < dead_zone_end {
+                        first_position_not_yet_searched = dead_zone_end;
+                        skipped_dead_zone = true;
+                        break;
+                    }
+                    active_run_index += 1;
+                }
+                if skipped_dead_zone {
+                    continue;
+                }
+                if left[probe_position] != right[probe_position] {
+                    first_position_not_yet_searched = probe_position + 1;
+                    continue;
+                }
+                if left[probe_position - 1] != right[probe_position - 1] {
+                    first_position_not_yet_searched = probe_position;
+                    continue;
+                }
+                if left[probe_position - 2] != right[probe_position - 2] {
+                    first_position_not_yet_searched = probe_position - 1;
+                    continue;
+                }
+                let mut run_start = probe_position - 2;
+                while run_start > first_position_not_yet_searched && left[run_start - 1] == right[run_start - 1] {
+                    run_start -= 1;
+                }
+                let mut run_end = probe_position + 1;
+                while run_end < end_of_compared_positions && left[run_end] == right[run_end] {
+                    run_end += 1;
+                }
+                if run_end - run_start >= minimum_number_of_equal_positions
+                    && is_primitive_unit(&stretch[run_start..run_start + unit_length])
+                {
+                    let segment_end = run_end + unit_length;
+                    candidate_segments.push(PeriodicSegment {
+                        start_position: stretch_start + run_start,
+                        end_position: stretch_start + segment_end,
+                        unit_length,
+                    });
+                    newly_found_runs.push((run_start, segment_end, unit_length));
+                }
+                first_position_not_yet_searched = run_end + 1;
+            }
+        }
+    }
+}
+
+/// Removes a newly marked run's bases from `candidate_segments` in place. A segment that overlaps the run keeps the
+/// parts on either side of it that still meet the thresholds; the others stay as they are.
 ///
 /// This gives exactly the candidates that a fresh search of the two stretches the run splits off would find: the
 /// part of a periodic segment that lies inside a smaller stretch is a maximal periodic segment of that stretch,
 /// marking never creates new segments, and the parts keep a primitive unit since their units are rotations of the
 /// segment's unit. The cap on the unit length (a third of the new stretch's length) needs no separate check, because
 /// a run of at least 3 copies that fits in a stretch has a unit no longer than a third of it.
-///
-/// Args:
-///     candidate_segments: the current candidates
-///     run_start: the first base of the marked run
-///     run_end: one past the last base of the marked run
-///
-/// Returns:
-///     the remaining candidates
-fn remove_marked_run_from_candidate_segments(
-    candidate_segments: Vec<PeriodicSegment>,
+fn remove_marked_run_from_candidate_segments_in_place(
+    candidate_segments: &mut Vec<PeriodicSegment>,
+    split_right_segments: &mut Vec<PeriodicSegment>,
     run_start: usize,
     run_end: usize,
-) -> Vec<PeriodicSegment> {
-    let mut remaining_candidate_segments = Vec::with_capacity(candidate_segments.len() + 1);
-    for segment in candidate_segments {
+) {
+    split_right_segments.clear();
+    let mut write_index = 0usize;
+    for read_index in 0..candidate_segments.len() {
+        let segment = candidate_segments[read_index];
         if segment.end_position <= run_start || segment.start_position >= run_end {
-            remaining_candidate_segments.push(segment);
+            candidate_segments[write_index] = segment;
+            write_index += 1;
             continue;
         }
+        let mut kept_left_part = false;
         if segment.start_position < run_start {
             let part_before_run = PeriodicSegment { end_position: run_start, ..segment };
             if part_before_run.meets_discovery_thresholds() {
-                remaining_candidate_segments.push(part_before_run);
+                candidate_segments[write_index] = part_before_run;
+                write_index += 1;
+                kept_left_part = true;
             }
         }
         if segment.end_position > run_end {
             let part_after_run = PeriodicSegment { start_position: run_end, ..segment };
             if part_after_run.meets_discovery_thresholds() {
-                remaining_candidate_segments.push(part_after_run);
+                if kept_left_part {
+                    split_right_segments.push(part_after_run);
+                } else {
+                    candidate_segments[write_index] = part_after_run;
+                    write_index += 1;
+                }
             }
         }
     }
-    remaining_candidate_segments
-}
-
-/// Returns every candidate segment in the given unmarked stretches.
-fn find_candidate_segments_in_unmarked_stretches(
-    sequence: &[u8],
-    unmarked_stretches: &[(usize, usize)],
-) -> Vec<PeriodicSegment> {
-    let mut candidate_segments = Vec::new();
-    for &(stretch_start, stretch_end) in unmarked_stretches {
-        find_candidate_segments_in_unmarked_stretch(sequence, stretch_start, stretch_end, &mut candidate_segments);
-    }
-    candidate_segments
+    candidate_segments.truncate(write_index);
+    candidate_segments.extend_from_slice(split_right_segments);
 }
 
 /// Returns the run the greedy search takes next: the candidate covering the most bases, with ties going to the
@@ -216,10 +327,49 @@ pub fn find_repeat_run_covering_the_most_bases(
     sequence: &[u8],
     unmarked_stretches: &[(usize, usize)],
 ) -> Option<DiscoveredRepeatRun> {
-    choose_candidate_covering_the_most_bases(&find_candidate_segments_in_unmarked_stretches(
-        sequence,
-        unmarked_stretches,
-    ))
+    let mut scratch = RepeatDiscoveryScratch::default();
+    for &(stretch_start, stretch_end) in unmarked_stretches {
+        find_candidate_segments_in_unmarked_stretch_with_scratch(
+            sequence,
+            stretch_start,
+            stretch_end,
+            &mut scratch.active_dead_zone_runs,
+            &mut scratch.newly_found_runs,
+            &mut scratch.candidate_segments,
+        );
+    }
+    choose_candidate_covering_the_most_bases(&scratch.candidate_segments)
+}
+
+/// Runs the greedy search inside a single unmarked stretch `stretch` (`0..stretch.len()`), calling `on_discovered_unit`
+/// with each chosen run's unit slice. Disjoint unmarked stretches don't interact, so running per stretch finds the exact
+/// same set of discovered units as searching all stretches together, with smaller candidate lists and reusable scratch.
+pub fn discover_repeat_units_in_single_stretch<'a>(
+    stretch: &'a [u8],
+    scratch: &mut RepeatDiscoveryScratch,
+    mut on_discovered_unit: impl FnMut(&'a [u8]),
+) {
+    if stretch.len() < MINIMUM_NUMBER_OF_BASES_FOR_DISCOVERY {
+        return;
+    }
+    scratch.candidate_segments.clear();
+    find_candidate_segments_in_unmarked_stretch_with_scratch(
+        stretch,
+        0,
+        stretch.len(),
+        &mut scratch.active_dead_zone_runs,
+        &mut scratch.newly_found_runs,
+        &mut scratch.candidate_segments,
+    );
+    while let Some(chosen_run) = choose_candidate_covering_the_most_bases(&scratch.candidate_segments) {
+        on_discovered_unit(&stretch[chosen_run.start_position..chosen_run.start_position + chosen_run.unit_length]);
+        remove_marked_run_from_candidate_segments_in_place(
+            &mut scratch.candidate_segments,
+            &mut scratch.split_right_segments,
+            chosen_run.start_position,
+            chosen_run.start_position + chosen_run.number_of_copies * chosen_run.unit_length,
+        );
+    }
 }
 
 /// Runs the greedy search for repeat units in the bases not marked as catalog motif copies.
@@ -235,12 +385,23 @@ pub fn discover_repeat_runs_greedily(
     sequence: &[u8],
     unmarked_stretches: &[(usize, usize)],
 ) -> Vec<DiscoveredRepeatRun> {
-    let mut candidate_segments = find_candidate_segments_in_unmarked_stretches(sequence, unmarked_stretches);
+    let mut scratch = RepeatDiscoveryScratch::default();
+    for &(stretch_start, stretch_end) in unmarked_stretches {
+        find_candidate_segments_in_unmarked_stretch_with_scratch(
+            sequence,
+            stretch_start,
+            stretch_end,
+            &mut scratch.active_dead_zone_runs,
+            &mut scratch.newly_found_runs,
+            &mut scratch.candidate_segments,
+        );
+    }
     let mut chosen_runs = Vec::new();
-    while let Some(chosen_run) = choose_candidate_covering_the_most_bases(&candidate_segments) {
+    while let Some(chosen_run) = choose_candidate_covering_the_most_bases(&scratch.candidate_segments) {
         chosen_runs.push(chosen_run);
-        candidate_segments = remove_marked_run_from_candidate_segments(
-            candidate_segments,
+        remove_marked_run_from_candidate_segments_in_place(
+            &mut scratch.candidate_segments,
+            &mut scratch.split_right_segments,
             chosen_run.start_position,
             chosen_run.start_position + chosen_run.number_of_copies * chosen_run.unit_length,
         );
@@ -470,5 +631,26 @@ mod tests {
                 is_marked
             );
         }
+    }
+
+    #[test]
+    fn single_stretch_discovery_matches_full_greedy_search_set_of_units() {
+        use std::collections::BTreeSet;
+        let sequence =
+            [b"GTAGTAGTA".to_vec(), b"C".repeat(12), b"X".to_vec(), b"A".repeat(10), b"ATATATATAT".to_vec()].concat();
+        let is_marked: Vec<bool> = sequence.iter().map(|&b| b == b'X').collect();
+        let stretches = find_unmarked_stretches(&is_marked);
+        let expected: BTreeSet<Vec<u8>> = discover_repeat_runs_greedily(&sequence, &stretches)
+            .into_iter()
+            .map(|run| sequence[run.start_position..run.start_position + run.unit_length].to_vec())
+            .collect();
+        let mut actual = BTreeSet::new();
+        let mut scratch = RepeatDiscoveryScratch::default();
+        for &(start, end) in &stretches {
+            discover_repeat_units_in_single_stretch(&sequence[start..end], &mut scratch, |unit| {
+                actual.insert(unit.to_vec());
+            });
+        }
+        assert_eq!(actual, expected);
     }
 }
